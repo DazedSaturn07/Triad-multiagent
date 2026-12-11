@@ -1,0 +1,289 @@
+import { describe, expect, it } from 'vitest';
+import {
+  AgentEventSchema,
+  AgentTaskSchema,
+  ContextRecordSchema,
+  MissionStateSchema,
+  MissionProvidersSchema,
+  PlanSchema,
+  TriadConfigSchema,
+  normalizeWorkerPath,
+  redactSecrets,
+  sanitizeStreamText,
+  sanitizeUnknownPayload,
+  stripTerminalEscapes,
+} from './index.js';
+
+const VALID_SHA256 = 'a'.repeat(64);
+const VALID_GIT_SHA = 'b'.repeat(40);
+const NOW = '2026-11-18T10:00:00.000Z';
+
+describe('contracts schemas', () => {
+  it('accepts seven distinct subscription profiles and rejects an eighth', () => {
+    const providers = Array.from({ length: 8 }, (_, i) => ({
+      id: 'codex-account-' + i,
+      type: 'cli',
+      adapter: 'codex',
+      codexHome: '/local/codex-' + i,
+      enabled: true,
+      binary: 'codex',
+    }));
+    expect(TriadConfigSchema.safeParse({ providers: providers.slice(0, 7) }).success).toBe(true);
+    expect(TriadConfigSchema.safeParse({ providers }).success).toBe(false);
+    expect(
+      TriadConfigSchema.safeParse({
+        providers: [1, 2].map((i) => ({
+          id: 'agy-' + i,
+          type: 'cli',
+          adapter: 'antigravity',
+          enabled: true,
+          binary: 'agy',
+        })),
+      }).success,
+    ).toBe(false);
+    expect(
+      TriadConfigSchema.safeParse({
+        providers: [1, 2].map((i) => ({
+          id: 'agy-' + i,
+          type: 'cli',
+          adapter: 'antigravity',
+          antigravityHome: '/local/agy-' + i,
+          enabled: true,
+          binary: 'agy',
+        })),
+      }).success,
+    ).toBe(true);
+  });
+
+  it('validates variable mission teams and keeps the reviewer out of the worker pool', () => {
+    const workerIds = Array.from({ length: 6 }, (_, i) => 'worker-' + i);
+    expect(
+      MissionProvidersSchema.safeParse({ workerIds, reviewerId: 'reviewer', maxParallel: 4 })
+        .success,
+    ).toBe(true);
+    expect(
+      MissionProvidersSchema.safeParse({ workerIds: ['worker'], reviewerId: null }).success,
+    ).toBe(true);
+    expect(MissionProvidersSchema.safeParse({ workerIds, reviewerId: workerIds[0] }).success).toBe(
+      false,
+    );
+    expect(
+      MissionProvidersSchema.safeParse({ workerIds: ['worker', 'worker'], reviewerId: null })
+        .success,
+    ).toBe(false);
+  });
+  it('validates AgentEvent strictly per agent-event.schema.json', () => {
+    const valid = {
+      eventId: 'evt-1',
+      missionId: 'mis-1',
+      taskId: 'task-1',
+      runId: 'run-1',
+      sequence: 0,
+      type: 'started' as const,
+      timestamp: NOW,
+      payload: { provider: 'codex' },
+      providerEventId: null,
+    };
+    expect(AgentEventSchema.parse(valid)).toEqual(valid);
+
+    expect(() => AgentEventSchema.parse({ ...valid, unexpectedField: true })).toThrow();
+    expect(() => AgentEventSchema.parse({ ...valid, sequence: -1 })).toThrow();
+  });
+
+  it('validates AgentTask strictly per agent-task.schema.json', () => {
+    const valid = {
+      taskId: 'T1',
+      missionId: 'mis-1',
+      planRevision: 1,
+      objective: 'Create contract schema',
+      acceptanceCriteria: ['Schema validates fixtures'],
+      worktreePath: 'X:/repo/.triad/worktrees/T1',
+      baseSha: VALID_GIT_SHA,
+      contextPacketHash: VALID_SHA256,
+      dependencies: [],
+      timeoutSeconds: 600,
+      allowedCommands: ['pnpm test'],
+    };
+    expect(AgentTaskSchema.parse(valid)).toEqual(valid);
+
+    expect(() => AgentTaskSchema.parse({ ...valid, timeoutSeconds: 10 })).toThrow();
+    expect(() => AgentTaskSchema.parse({ ...valid, baseSha: 'not-a-sha' })).toThrow();
+    expect(() => AgentTaskSchema.parse({ ...valid, dependencies: ['T0', 'T0'] })).toThrow();
+  });
+
+  it('validates ContextRecord strictly per context-record.schema.json', () => {
+    const valid = {
+      id: 'ctx-1',
+      projectId: 'proj-1',
+      missionId: 'mis-1',
+      taskId: null,
+      kind: 'decision' as const,
+      title: 'Use SQLite WAL',
+      revision: 1,
+      verificationStatus: 'verified' as const,
+      sha256: VALID_SHA256,
+      sourceEventId: 'evt-1',
+      sourceCommit: VALID_GIT_SHA,
+      createdAt: NOW,
+    };
+    expect(ContextRecordSchema.parse(valid)).toEqual(valid);
+    expect(() => ContextRecordSchema.parse({ ...valid, sha256: 'short' })).toThrow();
+  });
+
+  it('validates Plan strictly per plan.schema.json', () => {
+    const valid = {
+      missionId: 'mis-1',
+      revision: 1,
+      summary: 'Build task tracker',
+      questions: [],
+      tasks: [
+        {
+          id: 'T1',
+          title: 'Schema',
+          objective: 'Create SQLite schema',
+          dependencies: [],
+          acceptanceCriteria: ['Migrations run cleanly'],
+          fileOwnershipHints: ['packages/storage/src/schema.ts'],
+          providerPreference: 'codex' as const,
+        },
+      ],
+    };
+    expect(PlanSchema.parse(valid)).toEqual(valid);
+    expect(() => PlanSchema.parse({ ...valid, tasks: [] })).toThrow();
+  });
+
+  it('validates MissionState and TriadConfig defaults', () => {
+    const state = MissionStateSchema.parse({
+      missionId: 'mis-1',
+      status: 'executing',
+      planRevision: 2,
+      tasks: [{ id: 'T1', status: 'running' }],
+    });
+    expect(state.status).toBe('executing');
+
+    const cfg = TriadConfigSchema.parse({});
+    expect(cfg.limits.maxConcurrentRuns).toBe(3);
+  });
+});
+
+describe('provider configuration', () => {
+  const api = {
+    id: 'ollama',
+    type: 'api',
+    label: 'Ollama',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: 'llama3.2',
+    enabled: true,
+  };
+
+  it('reads configs written before API providers existed', () => {
+    const cfg = TriadConfigSchema.parse({
+      providers: [{ id: 'codex', binary: 'codex', enabled: true }],
+    });
+    expect(cfg.providers).toEqual([
+      { id: 'codex', type: 'cli', binary: 'codex', model: '', enabled: true },
+    ]);
+  });
+
+  it('accepts any mix of CLI, hosted API, and local providers', () => {
+    const cfg = TriadConfigSchema.parse({
+      providers: [
+        { id: 'gemini', type: 'cli', binary: 'gemini', model: 'gemini-test', enabled: true },
+        api,
+        {
+          ...api,
+          id: 'anthropic',
+          label: 'Anthropic',
+          protocol: 'anthropic',
+          baseUrl: 'https://api.anthropic.com/v1',
+          apiKeyEnv: 'ANTHROPIC_API_KEY',
+        },
+        { ...api, id: 'lan-vllm', baseUrl: 'http://192.168.1.20:8000/v1' },
+      ],
+    });
+    expect(cfg.providers.map((p) => p.id)).toEqual(['gemini', 'ollama', 'anthropic', 'lan-vllm']);
+    expect(TriadConfigSchema.parse({ providers: [] }).providers).toEqual([]);
+  });
+
+  it('rejects reserved and duplicate ids, plain http to public hosts, and bad env names', () => {
+    for (const providers of [
+      [{ ...api, id: 'codex' }],
+      [{ ...api, id: 'auto' }],
+      [api, { ...api }],
+      [{ ...api, id: 'remote', baseUrl: 'http://api.example.com/v1' }],
+      [{ ...api, id: 'cred', baseUrl: 'https://user:pass@api.example.com/v1' }],
+      [{ ...api, apiKeyEnv: 'BAD-NAME' }],
+      [{ ...api, id: 'Upper' }],
+    ]) {
+      expect(TriadConfigSchema.safeParse({ providers }).success, JSON.stringify(providers)).toBe(
+        false,
+      );
+    }
+  });
+
+  it('normalizes worker paths and rejects escapes and protected files', () => {
+    expect(normalizeWorkerPath('src\\app.ts')).toBe('src/app.ts');
+    expect(normalizeWorkerPath('./docs/./guide.md')).toBe('docs/guide.md');
+    for (const bad of [
+      '../x',
+      '/etc/passwd',
+      'C:/x',
+      'a/../../b',
+      '.git/config',
+      '.env',
+      'config/.env.local',
+      '.triad/x',
+      'id_rsa',
+      'nul.',
+      'a /b',
+      '',
+    ]) {
+      expect(normalizeWorkerPath(bad), bad).toBeNull();
+    }
+  });
+});
+
+describe('sanitization & secret redaction', () => {
+  it('strips ANSI CSI/OSC escape sequences and control characters', () => {
+    const malicious = '\x1b[31mERROR\x1b[0m \x1b]0;pwned-title\x07hello\x00world\nline2';
+    expect(stripTerminalEscapes(malicious)).toBe('ERROR helloworld\nline2');
+  });
+
+  it('redacts fixture provider keys, tokens, and private keys', () => {
+    const sample = [
+      'OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz123456',
+      'ANTHROPIC=sk-ant-api03-abcdefghijklmnopqrstuvwxyz',
+      'GOOGLE=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456',
+      'GH=ghp_1234567890abcdefghij1234567890',
+      'Authorization: Bearer supersecretbearertoken1234567890',
+      '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----',
+    ].join('\n');
+
+    const redacted = redactSecrets(sample);
+    expect(redacted).not.toContain('sk-proj-');
+    expect(redacted).not.toContain('sk-ant-');
+    expect(redacted).not.toContain('AIzaSy');
+    expect(redacted).not.toContain('ghp_1234');
+    expect(redacted).not.toContain('supersecretbearertoken');
+    expect(redacted).not.toContain('MIIEpAIBAAKCAQEA');
+  });
+
+  it('sanitizes nested objects and redacts sensitive keys', () => {
+    const cleaned = sanitizeUnknownPayload({
+      text: '\x1b[32mok\x1b[0m',
+      apiKey: 'should-never-leak',
+      nested: { authToken: 'secret', info: 'Bearer abcdefghijklmnopqrstuvwxyz' },
+    }) as Record<string, unknown>;
+
+    expect(cleaned.text).toBe('ok');
+    expect(cleaned.apiKey).toBe('[REDACTED:FIELD]');
+    expect((cleaned.nested as Record<string, unknown>).authToken).toBe('[REDACTED:FIELD]');
+    expect((cleaned.nested as Record<string, unknown>).info).toContain('[REDACTED:BEARER_TOKEN]');
+  });
+
+  it('truncates oversized stream output cleanly', () => {
+    const out = sanitizeStreamText('x'.repeat(200), 50);
+    expect(out).toContain('[truncated 150 chars]');
+  });
+});

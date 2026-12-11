@@ -1,0 +1,53 @@
+{
+  "name": "triad",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Local-first multi-agent engineering orchestrator for Codex CLI, Claude Code, and Antigravity CLI",
+  "engines": {
+    "node": ">=22.16.0",
+    "npm": ">=10.0.0"
+  },
+  "workspaces": [
+    "packages/contracts",
+    "packages/core",
+    "packages/git",
+    "packages/adapters",
+    "packages/storage",
+    "packages/testing",
+    "apps/desktop"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @triad/desktop",
+    "start": "npm run start -w @triad/desktop",
+    "build": "npm run build --workspaces --if-present",
+    "package:win": "npm run clean && npm run build && npm run licenses:prod && npm run package:win -w @triad/desktop",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "lint": "eslint .",
+    "format": "prettier --write \"**/*.{ts,tsx,json,md}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,json,md}\"",
+    "test": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
+    "test:coverage": "vitest run --project unit --coverage",
+    "test:e2e": "node apps/desktop/scripts/e2e-electron.mjs",
+    "test:all": "npm test && npm run test:integration && npm run test:e2e",
+    "test:live": "node packages/testing/scripts/live-smoke.mjs",
+    "audit:prod": "npm audit --omit=dev",
+    "licenses:prod": "node packages/testing/scripts/license-report.mjs",
+    "clean": "npm run clean --workspaces --if-present"
+  },
+  "overrides": {
+    "minimatch@>=7": "^11.0.12",
+    "tar": "^8.0.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.22.0",
+    "@types/node": "^22.13.10",
+    "@vitest/coverage-v8": "5.1.2",
+    "eslint": "^9.22.0",
+    "prettier": "^3.5.3",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.26.1",
+    "vitest": "5.1.2"
+  }
+}

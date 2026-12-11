@@ -1,0 +1,14 @@
+node_modules/
+dist/
+out/
+release/
+coverage/
+package-lock.json
+graphify-out/
+.triad/
+.claude/
+.local/
+AUDIT_REPORT.md
+CLAUDE.md
+RUNBOOK.md
+THIRD_PARTY_NOTICES.md

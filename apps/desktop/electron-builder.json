@@ -1,0 +1,17 @@
+{
+  "appId": "local.triad.orchestrator",
+  "productName": "Triad",
+  "directories": {
+    "output": "release"
+  },
+  "files": ["dist/**/*", "package.json"],
+  "extraResources": [
+    { "from": "../../LICENSE", "to": "LICENSE" },
+    { "from": "../../NOTICE", "to": "NOTICE" },
+    { "from": "../../THIRD_PARTY_NOTICES.md", "to": "THIRD_PARTY_NOTICES.md" }
+  ],
+  "win": {
+    "icon": "build/icon.ico",
+    "target": ["nsis", "portable"]
+  }
+}

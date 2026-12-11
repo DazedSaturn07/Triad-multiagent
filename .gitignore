@@ -1,0 +1,49 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+out/
+release/
+coverage/
+*.tsbuildinfo
+
+# Runtime data: SQLite databases, worktrees, artifacts, test fixtures, reports
+.triad/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Secrets
+.env
+.env.*
+*.pem
+*.p12
+*.pfx
+*.key
+**/auth.json
+**/.credentials.json
+**/secrets.json
+!.env.example
+
+# Personal guides, audit notes, and generated notices
+/AUDIT_REPORT.md
+/CLAUDE.md
+/RUNBOOK.md
+/THIRD_PARTY_NOTICES.md
+/.local/
+
+# Local tooling (knowledge graph, AI assistant settings)
+graphify-out/
+.claude/
+.codex/
+.kiro/
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
