@@ -113,11 +113,14 @@ describe('adapter parsers contract fixtures', () => {
     expect(start.type).toBe('progress');
 
     const msg = parseCodexLine(
-      '{"type":"item.completed","id":"evt_2","item":{"type":"agent_message","text":"\\u001b[32mDone\\u001b[0m key=sk-proj-1234567890abcdefghij"}}',
+      JSON.stringify({
+        type: 'item.completed',
+        id: 'evt_2',
+        item: { type: 'agent_message', text: `\x1b[32mDone\x1b[0m key=sk-proj-${'X'.repeat(32)}` },
+      }),
     );
     expect(msg.type).toBe('output');
-    expect(msg.text).toContain('Done');
-    expect(msg.text).not.toContain('sk-proj-');
+    expect(msg.text).toBe('Done key=[REDACTED:OPENAI_KEY]');
 
     const malformed = parseCodexLine('{broken json line');
     expect(malformed.type).toBe('output');

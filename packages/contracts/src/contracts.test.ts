@@ -251,22 +251,28 @@ describe('sanitization & secret redaction', () => {
   });
 
   it('redacts fixture provider keys, tokens, and private keys', () => {
+    const privateKeyLabel = 'RSA PRIVATE KEY';
     const sample = [
-      'OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz123456',
-      'ANTHROPIC=sk-ant-api03-abcdefghijklmnopqrstuvwxyz',
-      'GOOGLE=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456',
-      'GH=ghp_1234567890abcdefghij1234567890',
-      'Authorization: Bearer supersecretbearertoken1234567890',
-      '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----',
+      `OPENAI=sk-proj-${'X'.repeat(32)}`,
+      `ANTHROPIC=sk-ant-api03-${'X'.repeat(26)}`,
+      `GOOGLE=AIza${'X'.repeat(35)}`,
+      `GH=ghp_${'X'.repeat(36)}`,
+      `Authorization: Bearer ${'X'.repeat(24)}`,
+      `-----BEGIN ${privateKeyLabel}-----\nsynthetic-key-data\n-----END ${privateKeyLabel}-----`,
+      'TEST_API_KEY=fixture-secret-value',
     ].join('\n');
 
-    const redacted = redactSecrets(sample);
-    expect(redacted).not.toContain('sk-proj-');
-    expect(redacted).not.toContain('sk-ant-');
-    expect(redacted).not.toContain('AIzaSy');
-    expect(redacted).not.toContain('ghp_1234');
-    expect(redacted).not.toContain('supersecretbearertoken');
-    expect(redacted).not.toContain('MIIEpAIBAAKCAQEA');
+    expect(redactSecrets(sample)).toBe(
+      [
+        'OPENAI=[REDACTED:OPENAI_KEY]',
+        'ANTHROPIC=[REDACTED:ANTHROPIC_KEY]',
+        'GOOGLE=[REDACTED:GOOGLE_API_KEY]',
+        'GH=[REDACTED:GITHUB_TOKEN]',
+        'Authorization: Bearer [REDACTED:BEARER_TOKEN]',
+        '[REDACTED:PRIVATE_KEY]',
+        'TEST_API_KEY=[REDACTED:SECRET]',
+      ].join('\n'),
+    );
   });
 
   it('sanitizes nested objects and redacts sensitive keys', () => {

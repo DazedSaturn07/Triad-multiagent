@@ -137,9 +137,13 @@ describe('provider flexibility', () => {
     const detail = orch.getMission(mission.id);
     expect(detail.mission.status).toBe('completed');
     expect(detail.attempts.every((a) => a.adapter === 'solo')).toBe(true);
-    expect(detail.recentEvents.filter((e) => e.type === 'task.committed_by_triad')).toHaveLength(4);
-    const log = await runGit(repoPath, ['log', '--format=%s', '-n', '8', 'main']);
-    expect(log.stdout).toContain('Contracts, Types & Core Data Layer');
+    const commits = detail.recentEvents.filter((e) => e.type === 'task.committed_by_triad');
+    expect(commits).toHaveLength(4);
+    const history = await runGit(repoPath, ['rev-list', 'main']);
+    expect(history.exitCode).toBe(0);
+    expect(history.stdout.trim().split(/\s+/)).toEqual(
+      expect.arrayContaining(commits.map((e) => e.payload.headSha)),
+    );
   }, 120_000);
 
   it('spreads tasks across several providers and fails over when one is unusable', async () => {

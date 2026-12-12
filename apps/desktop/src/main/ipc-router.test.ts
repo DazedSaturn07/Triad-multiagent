@@ -225,7 +225,7 @@ describe('TypedIpcRouter security and validation', () => {
   it('redacts secrets in error messages and cleans up event subscriptions', async () => {
     const { router } = setup();
     const bad = await router.handle('project.open', {
-      path: 'X:/nonexistent-sk-proj-abcdefghijklmnopqrstuvwxyz123456',
+      path: `X:/nonexistent-sk-proj-${'X'.repeat(32)}`,
     });
     expect(bad.ok).toBe(false);
     if (!bad.ok) {
@@ -277,7 +277,7 @@ describe('TypedIpcRouter security and validation', () => {
       secrets,
       onSecretsChanged: (id) => changed.push(id),
     });
-    const key = 'sk-proj-abcdefghijklmnopqrstuvwxyz123456';
+    const key = 'test-api-key';
 
     const notApi = await router.handle('secrets.set', { providerId: 'codex', apiKey: key });
     expect(notApi.ok).toBe(false);
@@ -291,8 +291,8 @@ describe('TypedIpcRouter security and validation', () => {
 
     const status = await router.handle('secrets.status', {});
     expect(status).toEqual({ ok: true, data: { available: true, storedProviderIds: ['openai'] } });
-    expect(JSON.stringify(status)).not.toContain('sk-proj');
-    expect(JSON.stringify(await router.handle('config.get', {}))).not.toContain('sk-proj');
+    expect(JSON.stringify(status)).not.toContain(key);
+    expect(JSON.stringify(await router.handle('config.get', {}))).not.toContain(key);
 
     expect(await router.handle('secrets.clear', { providerId: 'openai' })).toEqual({
       ok: true,

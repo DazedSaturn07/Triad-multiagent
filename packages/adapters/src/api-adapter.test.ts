@@ -168,11 +168,11 @@ describe('ApiModelAdapter probe', () => {
     const report = await adapter({
       protocol: 'anthropic',
       model: 'claude-test',
-      getStoredKey: () => 'sk-ant-test-0123456789abcdef',
+      getStoredKey: () => 'test-api-key',
     }).probe();
     expect(report.status).toBe('available');
     expect(requests[0]?.url).toBe('/v1/models?limit=1000');
-    expect(requests[0]?.headers['x-api-key']).toBe('sk-ant-test-0123456789abcdef');
+    expect(requests[0]?.headers['x-api-key']).toBe('test-api-key');
     expect(requests[0]?.headers['anthropic-version']).toBe(ANTHROPIC_API_VERSION);
     expect(requests[0]?.headers.authorization).toBeUndefined();
   });
@@ -289,11 +289,11 @@ describe('ApiModelAdapter runs', () => {
     const anthropic = adapter({
       protocol: 'anthropic',
       model: 'claude-test',
-      getStoredKey: () => 'sk-ant-wrong-000000000000',
+      getStoredKey: () => 'rejected-test-key',
     });
     const denied = await run(anthropic, true);
     expect(denied.outcome.errorClass).toBe('auth_required');
-    expect(denied.outcome.stderrSummary).not.toContain('sk-ant-wrong');
+    expect(denied.outcome.stderrSummary).not.toContain('rejected-test-key');
   });
 
   it('reads Anthropic text blocks and sends max_tokens', async () => {
@@ -309,7 +309,7 @@ describe('ApiModelAdapter runs', () => {
       protocol: 'anthropic',
       model: 'claude-test',
       maxOutputTokens: 4096,
-      getStoredKey: () => 'sk-ant-test-0123456789abcdef',
+      getStoredKey: () => 'test-api-key',
     });
     const { outcome } = await run(a, true);
     expect(outcome.finalText).toBe('TRIAD_OK');
