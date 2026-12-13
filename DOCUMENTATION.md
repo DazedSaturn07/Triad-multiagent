@@ -333,7 +333,9 @@ Checked on Windows 11 with Node 24.15.0, npm 11.12.1, Git 2.45.1, and Electron 4
 | Claude Code           | Not installed on the test machine.                                                                                                                                                                                                                                                          |
 | Hosted and local APIs | Verified against local servers implementing the OpenAI-compatible and Anthropic protocols. Not yet run against a hosted API or a real local model server.                                                                                                                                   |
 
-**Open items:** a first hosted CI run, live checks of hosted APIs and Ollama or LM Studio, Claude Code, code signing, clean-machine installation, an accessibility audit, and macOS and Linux verification.
+**Hosted CI:** both Windows and Ubuntu CI jobs passed on 12 December 2026 at commit `4794dfed`. This covers automated tests, audits, and static checks, not live provider or desktop platform verification.
+
+**Open items:** live checks of hosted APIs and Ollama or LM Studio, Claude Code, code signing, clean-machine installation, an accessibility audit, and macOS and Linux verification.
 
 ## 16. Changelog
 
