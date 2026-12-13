@@ -34,6 +34,8 @@ export function normalizeWorkerPath(raw: string): string | null {
     if (lower === '.git' || lower === '.triad') return null;
     // Windows ignores trailing dots and spaces, which can alias protected names.
     if (/[. ]$/.test(segment)) return null;
+    // Windows reserves these device names even when followed by a file extension.
+    if (/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(segment)) return null;
   }
   const normalized = segments.join('/');
   return isProtectedPath(normalized) ? null : normalized;
