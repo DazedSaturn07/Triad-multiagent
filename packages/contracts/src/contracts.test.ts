@@ -227,6 +227,8 @@ describe('provider configuration', () => {
     expect(normalizeWorkerPath('./docs/./guide.md')).toBe('docs/guide.md');
     expect(normalizeWorkerPath('src/console.ts')).toBe('src/console.ts');
     expect(normalizeWorkerPath('docs/com10.txt')).toBe('docs/com10.txt');
+    expect(normalizeWorkerPath('src/conout-helper.ts')).toBe('src/conout-helper.ts');
+    expect(normalizeWorkerPath('src/normal name.txt')).toBe('src/normal name.txt');
     for (const bad of [
       '../x',
       '/etc/passwd',
@@ -247,6 +249,127 @@ describe('provider configuration', () => {
       'COM¹.txt',
       'LPT²',
       'dir/NUL/file.ts',
+      'CONIN
+      'a /b',
+      '',
+    ]) {
+      expect(normalizeWorkerPath(bad), bad).toBeNull();
+    }
+  });
+});
+
+describe('sanitization & secret redaction', () => {
+  it('strips ANSI CSI/OSC escape sequences and control characters', () => {
+    const malicious = '\x1b[31mERROR\x1b[0m \x1b]0;pwned-title\x07hello\x00world\nline2';
+    expect(stripTerminalEscapes(malicious)).toBe('ERROR helloworld\nline2');
+  });
+
+  it('redacts fixture provider keys, tokens, and private keys', () => {
+    const privateKeyLabel = 'RSA PRIVATE KEY';
+    const sample = [
+      `OPENAI=sk-proj-${'X'.repeat(32)}`,
+      `ANTHROPIC=sk-ant-api03-${'X'.repeat(26)}`,
+      `GOOGLE=AIza${'X'.repeat(35)}`,
+      `GH=ghp_${'X'.repeat(36)}`,
+      `Authorization: Bearer ${'X'.repeat(24)}`,
+      `-----BEGIN ${privateKeyLabel}-----\nsynthetic-key-data\n-----END ${privateKeyLabel}-----`,
+      'TEST_API_KEY=fixture-secret-value',
+    ].join('\n');
+
+    expect(redactSecrets(sample)).toBe(
+      [
+        'OPENAI=[REDACTED:OPENAI_KEY]',
+        'ANTHROPIC=[REDACTED:ANTHROPIC_KEY]',
+        'GOOGLE=[REDACTED:GOOGLE_API_KEY]',
+        'GH=[REDACTED:GITHUB_TOKEN]',
+        'Authorization: Bearer [REDACTED:BEARER_TOKEN]',
+        '[REDACTED:PRIVATE_KEY]',
+        'TEST_API_KEY=[REDACTED:SECRET]',
+      ].join('\n'),
+    );
+  });
+
+  it('sanitizes nested objects and redacts sensitive keys', () => {
+    const cleaned = sanitizeUnknownPayload({
+      text: '\x1b[32mok\x1b[0m',
+      apiKey: 'should-never-leak',
+      nested: { authToken: 'secret', info: 'Bearer abcdefghijklmnopqrstuvwxyz' },
+    }) as Record<string, unknown>;
+
+    expect(cleaned.text).toBe('ok');
+    expect(cleaned.apiKey).toBe('[REDACTED:FIELD]');
+    expect((cleaned.nested as Record<string, unknown>).authToken).toBe('[REDACTED:FIELD]');
+    expect((cleaned.nested as Record<string, unknown>).info).toContain('[REDACTED:BEARER_TOKEN]');
+  });
+
+  it('truncates oversized stream output cleanly', () => {
+    const out = sanitizeStreamText('x'.repeat(200), 50);
+    expect(out).toContain('[truncated 150 chars]');
+  });
+});
+,
+      'dir/conout
+      'a /b',
+      '',
+    ]) {
+      expect(normalizeWorkerPath(bad), bad).toBeNull();
+    }
+  });
+});
+
+describe('sanitization & secret redaction', () => {
+  it('strips ANSI CSI/OSC escape sequences and control characters', () => {
+    const malicious = '\x1b[31mERROR\x1b[0m \x1b]0;pwned-title\x07hello\x00world\nline2';
+    expect(stripTerminalEscapes(malicious)).toBe('ERROR helloworld\nline2');
+  });
+
+  it('redacts fixture provider keys, tokens, and private keys', () => {
+    const privateKeyLabel = 'RSA PRIVATE KEY';
+    const sample = [
+      `OPENAI=sk-proj-${'X'.repeat(32)}`,
+      `ANTHROPIC=sk-ant-api03-${'X'.repeat(26)}`,
+      `GOOGLE=AIza${'X'.repeat(35)}`,
+      `GH=ghp_${'X'.repeat(36)}`,
+      `Authorization: Bearer ${'X'.repeat(24)}`,
+      `-----BEGIN ${privateKeyLabel}-----\nsynthetic-key-data\n-----END ${privateKeyLabel}-----`,
+      'TEST_API_KEY=fixture-secret-value',
+    ].join('\n');
+
+    expect(redactSecrets(sample)).toBe(
+      [
+        'OPENAI=[REDACTED:OPENAI_KEY]',
+        'ANTHROPIC=[REDACTED:ANTHROPIC_KEY]',
+        'GOOGLE=[REDACTED:GOOGLE_API_KEY]',
+        'GH=[REDACTED:GITHUB_TOKEN]',
+        'Authorization: Bearer [REDACTED:BEARER_TOKEN]',
+        '[REDACTED:PRIVATE_KEY]',
+        'TEST_API_KEY=[REDACTED:SECRET]',
+      ].join('\n'),
+    );
+  });
+
+  it('sanitizes nested objects and redacts sensitive keys', () => {
+    const cleaned = sanitizeUnknownPayload({
+      text: '\x1b[32mok\x1b[0m',
+      apiKey: 'should-never-leak',
+      nested: { authToken: 'secret', info: 'Bearer abcdefghijklmnopqrstuvwxyz' },
+    }) as Record<string, unknown>;
+
+    expect(cleaned.text).toBe('ok');
+    expect(cleaned.apiKey).toBe('[REDACTED:FIELD]');
+    expect((cleaned.nested as Record<string, unknown>).authToken).toBe('[REDACTED:FIELD]');
+    expect((cleaned.nested as Record<string, unknown>).info).toContain('[REDACTED:BEARER_TOKEN]');
+  });
+
+  it('truncates oversized stream output cleanly', () => {
+    const out = sanitizeStreamText('x'.repeat(200), 50);
+    expect(out).toContain('[truncated 150 chars]');
+  });
+});
+,
+      'NUL .txt',
+      'src/COM1  .log',
+      'LPT³.txt',
       'a /b',
       '',
     ]) {
