@@ -107,6 +107,13 @@ afterEach(async () => {
 });
 
 describe('ApiModelAdapter probe', () => {
+  it('strips trailing slashes and whitespace without changing the endpoint path', async () => {
+    handler = (_req, res) => json(res, 200, { data: [{ id: 'test-model' }] });
+    const provider = adapter({ baseUrl: `  ${baseUrl}/api/v1///  ` });
+    expect((await provider.probe()).status).toBe('available');
+    expect(requests[0]?.url).toBe('/api/v1/models');
+  });
+
   it('rejects redirects before sending credentials or prompts to another path', async () => {
     handler = (_req, res) => {
       res.writeHead(307, { location: '/redirect-target' });
@@ -179,6 +186,19 @@ describe('ApiModelAdapter probe', () => {
 });
 
 describe('ApiModelAdapter runs', () => {
+  it('normalizes directory hints and ignores hints made entirely of slashes', async () => {
+    handler = (_req, res) => json(res, 200, chat('{"summary":"No edits","files":[]}'));
+    await run(adapter(), false, task({ fileHints: ['///'] }));
+    await run(adapter(), false, task({ fileHints: ['  .\\src\\//  '] }));
+    const prompts = requests.map(({ body }) => {
+      const messages = body?.messages as Array<{ role: string; content: string }>;
+      return messages.find((message) => message.role === 'user')?.content;
+    });
+    expect(prompts[0]).toContain('src/existing.ts');
+    expect(prompts[0]).not.toContain('export const existing = 1;');
+    expect(prompts[1]).toContain('export const existing = 1;');
+  });
+
   it('returns read-only text and omits token limits and sampling parameters', async () => {
     handler = (_req, res) => json(res, 200, chat('TRIAD_OK'));
     const { outcome } = await run(adapter(), true);

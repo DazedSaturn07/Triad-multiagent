@@ -98,8 +98,10 @@ const READ_ONLY_SYSTEM_PROMPT = [
   'Answer exactly what the user asks. When the user asks for JSON, reply with only that JSON.',
 ].join('\n');
 
-function trimSlashes(url: string): string {
-  return url.trim().replace(/\/+$/, '');
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end--;
+  return value.slice(0, end);
 }
 
 function extractJson(raw: string): unknown | null {
@@ -242,7 +244,7 @@ async function buildRepositorySnapshot(root: string, hints: readonly string[]): 
   }
 
   const normalizedHints = hints
-    .map((h) => h.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, ''))
+    .map((h) => stripTrailingSlashes(h.trim().replace(/\\/g, '/').replace(/^\.\//, '')))
     .filter(Boolean);
   const hinted = files.filter((f) => normalizedHints.some((h) => f === h || f.startsWith(`${h}/`)));
   const manifests = files.filter((f) => MANIFEST_FILES.includes(f));
@@ -301,7 +303,7 @@ export class ApiModelAdapter implements AgentAdapter {
   constructor(options: ApiModelAdapterOptions) {
     this.options = options;
     this.id = options.id;
-    this.baseUrl = trimSlashes(options.baseUrl);
+    this.baseUrl = stripTrailingSlashes(options.baseUrl.trim());
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
