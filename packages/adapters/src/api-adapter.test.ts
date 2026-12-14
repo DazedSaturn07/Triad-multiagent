@@ -235,13 +235,16 @@ describe('ApiModelAdapter runs', () => {
     expect(user).toContain('export const existing = 1;');
   });
 
-  it('refuses the whole edit set when any path escapes or is protected', async () => {
+  it('refuses the whole edit set when any path is disallowed', async () => {
     for (const badPath of [
       '../outside.txt',
       '.env',
       'C:/Windows/evil.txt',
       '.git/config',
       'src/../../x.txt',
+      'src/NUL.txt',
+      'src/COM1 .log',
+      'src/CONOUT$',
     ]) {
       handler = (_req, res) =>
         json(

@@ -225,6 +225,10 @@ describe('provider configuration', () => {
   it('normalizes worker paths and rejects escapes and protected files', () => {
     expect(normalizeWorkerPath('src\\app.ts')).toBe('src/app.ts');
     expect(normalizeWorkerPath('./docs/./guide.md')).toBe('docs/guide.md');
+    expect(normalizeWorkerPath('src/console.ts')).toBe('src/console.ts');
+    expect(normalizeWorkerPath('docs/com10.txt')).toBe('docs/com10.txt');
+    expect(normalizeWorkerPath('src/conout-helper.ts')).toBe('src/conout-helper.ts');
+    expect(normalizeWorkerPath('src/normal name.txt')).toBe('src/normal name.txt');
     for (const bad of [
       '../x',
       '/etc/passwd',
@@ -236,6 +240,20 @@ describe('provider configuration', () => {
       '.triad/x',
       'id_rsa',
       'nul.',
+      'NUL',
+      'src/CON.txt',
+      'aux.json',
+      'PRN',
+      'COM1.log',
+      'dir/LPT9',
+      'COM¹.txt',
+      'LPT²',
+      'dir/NUL/file.ts',
+      'CONIN$',
+      'dir/conout$',
+      'NUL .txt',
+      'src/COM1  .log',
+      'LPT³.txt',
       'a /b',
       '',
     ]) {
