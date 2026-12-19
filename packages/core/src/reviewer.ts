@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   LiveReviewResponseSchema,
   isProtectedPath,
+  normalizeWorkerPath,
   sanitizeStreamText,
   type AgentTask,
   type CritiqueFinding,
@@ -28,7 +29,8 @@ export interface DiffReviewInput {
 
 /**
  * Deterministic, evidence-based diff reviewer gate.
- * Never accepts verbal completion claims without actual Git commit + clean diff + passing tests.
+ * Rejects missing commits, empty diffs, protected-path edits, blockers, and failing reported tests.
+ * Missing test evidence produces a low-severity advisory note because API workers cannot run commands.
  */
 export function evaluateTaskDiffReview(input: DiffReviewInput): ReviewVerdict {
   const findings: CritiqueFinding[] = [];
@@ -56,7 +58,10 @@ export function evaluateTaskDiffReview(input: DiffReviewInput): ReviewVerdict {
     });
   }
 
-  const protectedTouches = input.changedFiles.filter((f) => isProtectedPath(f));
+  const protectedTouches = input.changedFiles.filter((f) => {
+    const norm = normalizeWorkerPath(f);
+    return isProtectedPath(norm ?? f);
+  });
   if (protectedTouches.length > 0) {
     findings.push({
       id: randomUUID(),
@@ -106,6 +111,27 @@ export function evaluateTaskDiffReview(input: DiffReviewInput): ReviewVerdict {
         correction: 'Resolve blockers or record a human decision before integration.',
       });
     }
+    if (input.workerReport.testResults.length === 0) {
+      findings.push({
+        id: randomUUID(),
+        severity: 'low',
+        impactedTaskId: input.task.id,
+        evidence: 'Worker report did not include any test command results.',
+        issue: 'No worker-reported test evidence was attached.',
+        correction:
+          'Review the diff manually or run verification tests before approving integration.',
+      });
+    }
+  } else {
+    findings.push({
+      id: randomUUID(),
+      severity: 'low',
+      impactedTaskId: input.task.id,
+      evidence: 'No structured worker report was produced.',
+      issue: 'No worker-reported test evidence was attached.',
+      correction:
+        'Review the diff manually or run verification tests before approving integration.',
+    });
   }
 
   const hasBlockingFinding = findings.some(
@@ -173,11 +199,20 @@ export async function runLiveTaskReview(input: {
     };
   }
 
-  let parsed: unknown;
+  let parsed: unknown = null;
   try {
     const text = outcome.finalText.trim();
-    const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text);
-    parsed = JSON.parse(fenced?.[1] ?? text);
+    const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(text);
+    const candidate = fenced?.[1]?.trim() ?? text;
+    try {
+      parsed = JSON.parse(candidate);
+    } catch {
+      const start = text.indexOf('{');
+      const end = text.lastIndexOf('}');
+      if (start !== -1 && end > start) {
+        parsed = JSON.parse(text.slice(start, end + 1));
+      }
+    }
   } catch {
     parsed = null;
   }

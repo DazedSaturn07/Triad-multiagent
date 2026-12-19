@@ -17,7 +17,15 @@ export interface SecretStore {
  * safeStorage API; the synchronous one is deprecated in Electron 45 and removed in 46.
  */
 export class SafeStorageSecretStore implements SecretStore {
+  private writeQueue: Promise<unknown> = Promise.resolve();
+
   constructor(private readonly filePath: string) {}
+
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.writeQueue.then(fn, fn);
+    this.writeQueue = next.catch(() => undefined);
+    return next;
+  }
 
   async isAvailable(): Promise<boolean> {
     if (!(await safeStorage.isAsyncEncryptionAvailable())) return false;
@@ -33,12 +41,18 @@ export class SafeStorageSecretStore implements SecretStore {
       const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(
         Buffer.from(encoded, 'base64'),
       );
-      const replacement = shouldReEncrypt ? await safeStorage.encryptStringAsync(result) : null;
-      const data = this.read();
-      if (data.get(providerId) !== encoded) return null;
-      if (replacement) {
-        data.set(providerId, replacement.toString('base64'));
-        this.write(data);
+      if (shouldReEncrypt) {
+        const replacement = await safeStorage.encryptStringAsync(result);
+        const stillMatches = await this.serialize(async () => {
+          const data = this.read();
+          if (data.get(providerId) !== encoded) return false;
+          data.set(providerId, replacement.toString('base64'));
+          this.write(data);
+          return true;
+        });
+        if (!stillMatches) return null;
+      } else if (this.read().get(providerId) !== encoded) {
+        return null;
       }
       return result;
     } catch {
@@ -53,17 +67,21 @@ export class SafeStorageSecretStore implements SecretStore {
         'OS encryption is not available on this machine. Set the key in an environment variable instead.',
       );
     }
-    const encrypted = await safeStorage.encryptStringAsync(secret);
-    const data = this.read();
-    data.set(providerId, encrypted.toString('base64'));
-    this.write(data);
+    return this.serialize(async () => {
+      const encrypted = await safeStorage.encryptStringAsync(secret);
+      const data = this.read();
+      data.set(providerId, encrypted.toString('base64'));
+      this.write(data);
+    });
   }
 
   async delete(providerId: string): Promise<boolean> {
-    const data = this.read();
-    if (!data.delete(providerId)) return false;
-    this.write(data);
-    return true;
+    return this.serialize(async () => {
+      const data = this.read();
+      if (!data.delete(providerId)) return false;
+      this.write(data);
+      return true;
+    });
   }
 
   async list(): Promise<string[]> {
@@ -81,6 +99,8 @@ export class SafeStorageSecretStore implements SecretStore {
       );
     } catch (error) {
       if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return new Map();
+      // Recover cleanly from corrupted JSON so the user can store new keys via Settings.
+      if (error instanceof SyntaxError) return new Map();
       throw error;
     }
   }

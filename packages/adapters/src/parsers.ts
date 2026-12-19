@@ -10,6 +10,7 @@ export interface ParsedProviderLine {
   readonly text?: string;
   readonly finalResponse?: string;
   readonly terminalError?: string;
+  readonly clearTerminalError?: boolean;
   readonly providerEventId?: string | null;
   readonly sessionId?: string | null;
   readonly payload: Record<string, unknown>;
@@ -74,11 +75,13 @@ export function parseCodexLine(rawLine: string): ParsedProviderLine {
 
   if (evtType === 'error' || evtType === 'turn.failed') {
     const msg = pickString(obj, 'message', 'error') ?? sanitizeStreamText(trimmed, 1024);
+    const cleanMsg = sanitizeStreamText(msg, 4096);
     return {
       type: 'failed',
-      text: sanitizeStreamText(msg, 4096),
+      text: cleanMsg,
+      terminalError: cleanMsg,
       providerEventId: eventId,
-      payload: { message: sanitizeStreamText(msg, 4096), raw: safeObj },
+      payload: { message: cleanMsg, raw: safeObj },
     };
   }
 
@@ -186,6 +189,7 @@ export function parseClaudeLine(rawLine: string): ParsedProviderLine {
     return {
       type: isError ? 'failed' : 'output',
       text: resultText,
+      ...(isError ? { terminalError: resultText || 'Claude reported an error result.' } : {}),
       sessionId,
       providerEventId: eventId,
       payload: { text: resultText, isError, raw: safeObj },
@@ -243,13 +247,14 @@ export function parseGeminiLine(rawLine: string): ParsedProviderLine {
   }
 
   if (evtType === 'message') {
+    const role = pickString(obj, 'role');
     const text = sanitizeStreamText(pickString(obj, 'content', 'text') ?? '', 16_384);
     return {
       type: 'output',
-      text,
+      ...(role !== 'user' ? { text } : {}),
       sessionId,
       providerEventId: eventId,
-      payload: { role: pickString(obj, 'role'), text, raw: safeObj },
+      payload: { role, text, raw: safeObj },
     };
   }
 
@@ -267,6 +272,7 @@ export function parseGeminiLine(rawLine: string): ParsedProviderLine {
     return {
       type: 'failed',
       text: msg,
+      terminalError: msg,
       sessionId,
       providerEventId: eventId,
       payload: { message: msg, raw: safeObj },
@@ -275,10 +281,15 @@ export function parseGeminiLine(rawLine: string): ParsedProviderLine {
 
   if (evtType === 'result') {
     const status = pickString(obj, 'status');
-    const text = sanitizeStreamText(pickString(obj, 'response', 'content', 'text') ?? '', 16_384);
+    const isError = status === 'error';
+    const text = sanitizeStreamText(
+      pickString(obj, 'response', 'content', 'text', 'error') ?? '',
+      16_384,
+    );
     return {
-      type: status === 'error' ? 'failed' : 'output',
+      type: isError ? 'failed' : 'output',
       text,
+      ...(isError ? { terminalError: text || 'Gemini reported an error result.' } : {}),
       sessionId,
       providerEventId: eventId,
       payload: { status, text, raw: safeObj },
@@ -303,7 +314,9 @@ export function classifyProviderFailure(params: {
   if (params.cancelled) return 'cancelled';
   if (params.timedOut) return 'timeout';
 
-  const combined = `${params.stderr}\n${params.stdout}`.toLowerCase();
+  // Prefer stderr and structured JSON error messages so normal stdout text cannot disable healthy providers.
+  const structuredError = extractProviderErrorMessage(params.stderr, params.stdout) ?? '';
+  const combined = `${params.stderr}\n${structuredError}`.toLowerCase();
   if (
     /(model_not_found|model is not supported|model not found|model does not exist|unknown model|invalid model|no such model|model ["'][^"'\n]{1,120}["'] not found|not_found_error[^\n]{0,80}model)/.test(
       combined,
@@ -315,14 +328,14 @@ export function classifyProviderFailure(params: {
     return 'auth_required';
   }
   if (
-    /(not logged in|login required|authentication|unauthorized|invalid api key|invalid x-api-key|incorrect api key|expired token|401\b|auth required|please sign in|permission_denied)/.test(
+    /(not logged in|login required|authentication|unauthorized|invalid api key|invalid x-api-key|incorrect api key|expired token|\b401\b|auth required|please sign in|permission_denied)/.test(
       combined,
     )
   ) {
     return 'auth_required';
   }
   if (
-    /(rate limit|too many requests|429\b|quota exceeded|resource_exhausted|insufficient_quota|usage limit|overloaded_error|credit balance)/.test(
+    /(rate limit|too many requests|\b429\b|quota exceeded|resource_exhausted|insufficient_quota|usage limit|overloaded_error|credit balance)/.test(
       combined,
     )
   ) {
@@ -403,11 +416,12 @@ export function parseAntigravityLine(rawLine: string): ParsedProviderLine {
     const result = asRecord(event.result);
     const sessionId = result ? pickString(result, 'conversation_id') : null;
     if (typeof result?.response === 'string' && result.response.trim()) {
-      const finalResponse = sanitizeStreamText(result.response, 128_000);
+      const finalResponse = sanitizeStreamText(result.response, 512_000);
       return {
         type: 'output',
         sessionId,
         finalResponse,
+        clearTerminalError: true,
         payload: { stream: 'stdout', text: finalResponse.slice(0, 8192) },
       };
     }

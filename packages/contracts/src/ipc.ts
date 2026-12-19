@@ -52,6 +52,13 @@ const CliAccountSchema = z.object({
 });
 export type CliAccount = z.infer<typeof CliAccountSchema>;
 
+// eslint-disable-next-line no-control-regex
+const NO_CTRL = /^[^\x00-\x1F\x7F]+$/;
+// eslint-disable-next-line no-control-regex
+const NO_NULL = /^[^\x00]+$/;
+const IdString = z.string().min(1).max(200).regex(NO_CTRL, 'Invalid characters.');
+const PathString = z.string().min(1).max(4096).regex(NO_CTRL, 'Invalid path characters.');
+
 export const IpcSchemas = {
   'accounts.start': {
     req: z
@@ -73,12 +80,7 @@ export const IpcSchemas = {
   'accounts.code': {
     req: z
       .object({
-        code: z
-          .string()
-          .trim()
-          .min(1)
-          .max(1024)
-          .regex(/^[^\r\n]+$/),
+        code: z.string().trim().min(1).max(1024).regex(NO_CTRL, 'Invalid authorization code.'),
       })
       .strict(),
     res: z.boolean(),
@@ -94,11 +96,11 @@ export const IpcSchemas = {
   },
 
   'project.open': {
-    req: z.object({ path: z.string().min(1) }).strict(),
+    req: z.object({ path: PathString }).strict(),
     res: ProjectSchema,
   },
   'project.initialize': {
-    req: z.object({ path: z.string().min(1) }).strict(),
+    req: z.object({ path: PathString }).strict(),
     res: ProjectSchema,
   },
   'providers.status': { req: z.object({}).strict(), res: z.array(CapabilityReportSchema) },
@@ -107,7 +109,7 @@ export const IpcSchemas = {
     res: z.array(ProjectSchema),
   },
   'project.deleteData': {
-    req: z.object({ projectId: z.string().min(1) }).strict(),
+    req: z.object({ projectId: IdString }).strict(),
     res: z.object({ deleted: z.boolean() }),
   },
   'providers.probe': {
@@ -127,7 +129,10 @@ export const IpcSchemas = {
   /** Stores an API key. Keys never travel back to the renderer. */
   'secrets.set': {
     req: z
-      .object({ providerId: ProviderIdSchema, apiKey: z.string().trim().min(8).max(4096) })
+      .object({
+        providerId: ProviderIdSchema,
+        apiKey: z.string().trim().min(8).max(4096).regex(NO_CTRL, 'Invalid API key characters.'),
+      })
       .strict(),
     res: z.object({ stored: z.boolean() }),
   },
@@ -138,65 +143,68 @@ export const IpcSchemas = {
   'mission.create': {
     req: z
       .object({
-        projectId: z.string().min(1),
-        prompt: z.string().min(1).max(20000),
+        projectId: IdString,
+        prompt: z.string().min(1).max(20000).regex(NO_NULL, 'Invalid prompt characters.'),
         providers: MissionProvidersSchema.optional(),
       })
       .strict(),
     res: MissionSchema,
   },
   'mission.list': {
-    req: z.object({ projectId: z.string().min(1) }).strict(),
+    req: z.object({ projectId: IdString }).strict(),
     res: z.array(MissionSchema),
   },
   'mission.plan': {
-    req: z.object({ missionId: z.string().min(1) }).strict(),
+    req: z.object({ missionId: IdString }).strict(),
     res: PlanRecordSchema,
   },
   'mission.approvePlan': {
     req: z
       .object({
-        missionId: z.string().min(1),
+        missionId: IdString,
         revision: z.number().int().min(1),
-        assignments: z.record(z.string().min(1), ProviderIdSchema).optional(),
+        assignments: z
+          .record(z.string().min(1).max(200).regex(NO_CTRL), ProviderIdSchema)
+          .refine((rec) => Object.keys(rec).length <= 100, 'Too many task assignments.')
+          .optional(),
       })
       .strict(),
     res: ApprovalRecordSchema,
   },
   'mission.start': {
-    req: z.object({ missionId: z.string().min(1), idempotencyKey: z.string().min(1) }).strict(),
+    req: z.object({ missionId: IdString, idempotencyKey: IdString }).strict(),
     res: MissionSchema,
   },
   'mission.pause': {
-    req: z.object({ missionId: z.string().min(1) }).strict(),
+    req: z.object({ missionId: IdString }).strict(),
     res: MissionSchema,
   },
   'mission.cancel': {
-    req: z.object({ missionId: z.string().min(1) }).strict(),
+    req: z.object({ missionId: IdString }).strict(),
     res: MissionSchema,
   },
   'mission.get': {
-    req: z.object({ missionId: z.string().min(1) }).strict(),
+    req: z.object({ missionId: IdString }).strict(),
     res: MissionDetailSchema,
   },
   'mission.metrics': {
-    req: z.object({ missionId: z.string().min(1) }).strict(),
+    req: z.object({ missionId: IdString }).strict(),
     res: MissionMetricsSchema,
   },
   'task.retry': {
-    req: z.object({ taskId: z.string().min(1) }).strict(),
+    req: z.object({ taskId: IdString }).strict(),
     res: TaskRecordSchema,
   },
   'task.cancel': {
-    req: z.object({ taskId: z.string().min(1) }).strict(),
+    req: z.object({ taskId: IdString }).strict(),
     res: TaskRecordSchema,
   },
   'approval.resolve': {
     req: z
       .object({
-        approvalId: z.string().min(1),
+        approvalId: IdString,
         decision: z.enum(['approved', 'rejected']),
-        actor: z.string().min(1).optional(),
+        actor: z.string().min(1).max(120).regex(NO_CTRL).optional(),
       })
       .strict(),
     res: ApprovalRecordSchema,
@@ -204,12 +212,12 @@ export const IpcSchemas = {
   'decision.record': {
     req: z
       .object({
-        missionId: z.string().min(1),
-        key: z.string().min(1),
-        question: z.string().min(1),
-        choice: z.string().min(1),
-        rationale: z.string().min(1),
-        approver: z.string().min(1).default('user'),
+        missionId: IdString,
+        key: z.string().min(1).max(200).regex(NO_CTRL),
+        question: z.string().min(1).max(4000).regex(NO_NULL),
+        choice: z.string().min(1).max(4000).regex(NO_NULL),
+        rationale: z.string().min(1).max(8000).regex(NO_NULL),
+        approver: z.string().min(1).max(120).regex(NO_CTRL).default('user'),
       })
       .strict(),
     res: DecisionRecordSchema,
@@ -217,20 +225,20 @@ export const IpcSchemas = {
   'context.list': {
     req: z
       .object({
-        missionId: z.string().min(1),
+        missionId: IdString,
         kind: ContextRecordKindSchema.optional(),
       })
       .strict(),
     res: z.array(StoredContextRecordSchema),
   },
   'integration.preview': {
-    req: z.object({ taskId: z.string().min(1) }).strict(),
+    req: z.object({ taskId: IdString }).strict(),
     res: MergePreviewSchema,
   },
   'integration.approve': {
     req: z
       .object({
-        taskId: z.string().min(1),
+        taskId: IdString,
         expectedBaseSha: GitShaSchema,
         expectedTaskSha: GitShaSchema.optional(),
       })
@@ -238,20 +246,18 @@ export const IpcSchemas = {
     res: MergeResultSchema,
   },
   'mission.export': {
-    req: z.object({ missionId: z.string().min(1), format: z.enum(['json', 'md']) }).strict(),
+    req: z.object({ missionId: IdString, format: z.enum(['json', 'md']) }).strict(),
     res: ExportLocationSchema,
   },
   'events.subscribe': {
-    req: z
-      .object({ missionId: z.string().min(1), sinceSequence: z.number().int().min(0) })
-      .strict(),
+    req: z.object({ missionId: IdString, sinceSequence: z.number().int().min(0) }).strict(),
     res: z.object({
-      subscriptionId: z.string().min(1),
+      subscriptionId: IdString,
       replayed: z.array(EventRecordSchema),
     }),
   },
   'events.unsubscribe': {
-    req: z.object({ subscriptionId: z.string().min(1) }).strict(),
+    req: z.object({ subscriptionId: IdString }).strict(),
     res: z.object({ unsubscribed: z.boolean() }),
   },
   'config.get': {

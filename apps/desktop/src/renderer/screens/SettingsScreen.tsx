@@ -5,7 +5,7 @@ import { DatabaseBackup, Download, Trash2 } from 'lucide-react';
 import { AccountConnect } from '../components/AccountConnect.js';
 import { ACCENTS, THEMES, type useAppearance } from '../hooks/useAppearance.js';
 import { ProvidersEditor } from '../components/ProvidersEditor.js';
-import { Button, PageHeader } from '../components/ui.js';
+import { Button, ConfirmDangerButton, PageHeader } from '../components/ui.js';
 
 interface SettingsScreenProps {
   config: TriadConfig | null;
@@ -88,7 +88,7 @@ const LIMIT_FIELDS: Array<{
 ];
 
 const INVARIANTS: Array<[string, string]> = [
-  ['IPC transport', 'Loopback only'],
+  ['IPC transport', 'Local Mojo IPC (sandboxed)'],
   ['CLI sign-in', 'Managed by the provider'],
   ['Push to remotes', 'Disabled'],
   ['Protected branch merge', 'Requires approval'],
@@ -358,19 +358,12 @@ export function SettingsScreen({
                 label="Delete mission records"
                 hint={`Removes ${project.name} from Triad. Existing worktrees and exports stay on disk.`}
               >
-                <Button
-                  variant="danger"
-                  className="w-full"
-                  onClick={() => {
-                    if (
-                      window.confirm('Remove the Triad mission records for ' + project.name + '?')
-                    ) {
-                      void onDeleteProjectData(project.id);
-                    }
-                  }}
-                >
-                  <Trash2 /> Delete Data
-                </Button>
+                <ConfirmDangerButton
+                  label="Delete Data"
+                  confirmLabel={`Delete ${project.name} records`}
+                  icon={<Trash2 />}
+                  onConfirm={() => onDeleteProjectData(project.id)}
+                />
               </Row>
             )}
           </Group>

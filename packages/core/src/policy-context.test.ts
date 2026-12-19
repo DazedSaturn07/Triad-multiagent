@@ -1,11 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import { isProtectedPath } from '@triad/contracts';
 import {
+  buildContextPacket,
   buildStructuredPlan,
   checkPacketStaleness,
   evaluateTaskDiffReview,
+  exportMissionReport,
   runIndependentCritiques,
 } from './index.js';
+import type { TriadRepository } from './ports.js';
 
 describe('protected path guards', () => {
   it('blocks protected paths including .env, SSH keys, and .git/config', () => {
@@ -174,5 +180,133 @@ describe('planner, independent critics, and staleness detection', () => {
         { command: 'npm run lint', exitCode: 2 },
       ]),
     ).toBe('reject');
+  });
+
+  it('bounds buildContextPacket, blocks sibling prefix traversal, and escapes Markdown exports', () => {
+    const parent = mkdtempSync(join(tmpdir(), 'triad-ctx-'));
+    try {
+      const repoDir = join(parent, 'repo');
+      const siblingDir = join(parent, 'repo-secret');
+      mkdirSync(repoDir);
+      mkdirSync(siblingDir);
+      writeFileSync(join(siblingDir, 'keys.txt'), 'TOP_SECRET_VALUE', 'utf8');
+      writeFileSync(join(repoDir, 'a.ts'), 'const x = "```breakout```";\n', 'utf8');
+
+      const fakeRepo = {
+        listContextRecords: vi.fn(() => [
+          {
+            id: 'r1',
+            projectId: 'p1',
+            missionId: 'm1',
+            taskId: null,
+            kind: 'note' as const,
+            title: 'Note',
+            bodyOrPath: 'hello ```fence``` world',
+            sha256: 'a'.repeat(64),
+            sourceEventId: null,
+            sourceCommit: null,
+            revision: 1,
+            verificationStatus: 'proposed' as const,
+            confidence: 0.5,
+            createdAt: '2026-11-18T10:00:00.000Z',
+            supersededBy: null,
+          },
+        ]),
+        searchContextRecords: vi.fn(() => [
+          {
+            id: 'r2',
+            projectId: 'p1',
+            missionId: 'other-mission',
+            taskId: null,
+            kind: 'note' as const,
+            title: 'Foreign Proposed',
+            bodyOrPath: 'UNVERIFIED_FOREIGN',
+            sha256: 'b'.repeat(64),
+            sourceEventId: null,
+            sourceCommit: null,
+            revision: 1,
+            verificationStatus: 'proposed' as const,
+            confidence: 0.5,
+            createdAt: '2026-11-18T10:00:00.000Z',
+            supersededBy: null,
+          },
+        ]),
+      } as unknown as TriadRepository;
+
+      const siblingHint = `../${basename(siblingDir)}/keys.txt`;
+      const packet = buildContextPacket({
+        repo: fakeRepo,
+        projectId: 'p1',
+        repoRootPath: repoDir,
+        missionId: 'm1',
+        plan: {
+          id: 'pl1',
+          missionId: 'm1',
+          revision: 1,
+          markdown: '',
+          planJson: { missionId: 'm1', revision: 1, summary: 's', questions: [], tasks: [] },
+          critiques: [],
+          status: 'approved',
+          createdAt: '2026-11-18T10:00:00.000Z',
+        },
+        task: {
+          id: 't1',
+          missionId: 'm1',
+          title: 'Task',
+          objective: 'Obj',
+          acceptanceCriteria: ['ok'],
+          fileOwnershipHints: [siblingHint, 'a.ts'],
+          status: 'leased',
+          priority: 1,
+          providerPreference: 'auto',
+          branch: null,
+          worktreePath: repoDir,
+          baseSha: 'a'.repeat(40),
+          dependencies: [],
+          createdAt: '2026-11-18T10:00:00.000Z',
+          updatedAt: '2026-11-18T10:00:00.000Z',
+        },
+        decisions: [],
+        maxChars: 900,
+      });
+      expect(packet.renderedText).not.toContain('TOP_SECRET_VALUE');
+      expect(packet.renderedText).not.toContain('UNVERIFIED_FOREIGN');
+      expect(packet.renderedText.length).toBeLessThanOrEqual(900);
+
+      // Export escapes Markdown control characters
+      const exported = exportMissionReport({
+        project: {
+          id: 'p1',
+          name: 'Demo <script>',
+          repoPath: repoDir,
+          defaultBranch: 'main',
+          createdAt: '2026-11-18T10:00:00.000Z',
+        },
+        detail: {
+          mission: {
+            id: 'm1',
+            projectId: 'p1',
+            prompt: 'test',
+            status: 'completed',
+            approvedPlanRevision: 1,
+            createdAt: '2026-11-18T10:00:00.000Z',
+            updatedAt: '2026-11-18T10:00:00.000Z',
+          },
+          plans: [],
+          tasks: [],
+          attempts: [],
+          approvals: [],
+          decisions: [],
+          contextRecords: [],
+          artifacts: [],
+          mergeAttempts: [],
+          recentEvents: [],
+        },
+        format: 'md',
+      });
+      expect(readFileSync(exported.path, 'utf8')).toContain('Demo &lt;script&gt;');
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
   });
 });

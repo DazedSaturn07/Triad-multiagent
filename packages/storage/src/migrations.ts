@@ -221,6 +221,14 @@ export const MIGRATIONS: readonly Migration[] = [
     name: 'mission_provider_assignments',
     sql: 'ALTER TABLE missions ADD COLUMN providers_json TEXT;',
   },
+  {
+    version: 5,
+    name: 'event_query_indexes',
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_events_created_type ON events(created_at, type);
+      CREATE INDEX IF NOT EXISTS idx_events_mission_type ON events(mission_id, type);
+    `,
+  },
 ];
 
 export function runMigrations(conn: SqliteConnection): void {
@@ -236,14 +244,14 @@ export function runMigrations(conn: SqliteConnection): void {
     );
   `);
 
-  const appliedRows = conn.all<{ version: number }>('SELECT version FROM __triad_migrations');
-  const applied = new Set(appliedRows.map((r) => Number(r.version)));
-
   for (const migration of MIGRATIONS) {
-    if (applied.has(migration.version)) {
-      continue;
-    }
     conn.transaction(() => {
+      // Re-check inside BEGIN IMMEDIATE so concurrent startups cannot apply the same migration twice.
+      const existing = conn.get<{ version: number }>(
+        'SELECT version FROM __triad_migrations WHERE version = ?',
+        migration.version,
+      );
+      if (existing) return;
       conn.exec(migration.sql);
       conn.run(
         'INSERT INTO __triad_migrations (version, name, applied_at) VALUES (?, ?, ?)',

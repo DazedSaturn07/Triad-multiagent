@@ -60,3 +60,18 @@ it('removes staged downloads when checksums disagree', async () => {
   await expect(installAntigravity(folder, 'amd64', request)).rejects.toThrow(/checksum/);
   expect(readdirSync(join(folder, 'bin'))).toEqual([]);
 });
+
+it('wraps malformed manifests and invalid URLs in OrchestratorError', async () => {
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response('not-json'))
+    .mockResolvedValueOnce(
+      Response.json({ url: 'https://storage.googleapis.com/b/not-exe.bin', sha512 }),
+    );
+  await expect(installAntigravity(folder, 'amd64', request)).rejects.toMatchObject({
+    code: 'CLI_INSTALL_FAILED',
+  });
+  await expect(installAntigravity(folder, 'amd64', request)).rejects.toMatchObject({
+    code: 'CLI_INSTALL_FAILED',
+  });
+});

@@ -42,9 +42,12 @@ export function useTriadController() {
   });
 
   const activeMissionId = useRef<string | null>(null);
+  const activeProjectId = useRef<string | null>(null);
   const missionLoad = useRef(0);
+  const missionListLoad = useRef(0);
   const activeSubId = useRef<string | null>(null);
   const bannerTimer = useRef<number | null>(null);
+  const startKeys = useRef(new Map<string, string>());
 
   const clearBanner = useCallback(() => {
     if (bannerTimer.current !== null) {
@@ -96,7 +99,9 @@ export function useTriadController() {
   }, []);
 
   const refreshMissions = useCallback(async (projectId: string) => {
+    const req = ++missionListLoad.current;
     const res = await ipcInvoke('mission.list', { projectId });
+    if (req !== missionListLoad.current || activeProjectId.current !== projectId) return;
     if (res.ok) setMissions(res.data);
   }, []);
 
@@ -150,31 +155,39 @@ export function useTriadController() {
 
   useEffect(() => {
     if (!hasElectronBridge()) return;
+    let cancelled = false;
     void (async () => {
       const [projRes, cfgRes] = await Promise.all([
         ipcInvoke('project.list', {}),
         ipcInvoke('config.get', {}),
       ]);
+      if (cancelled) return;
       if (projRes.ok) {
         setProjects(projRes.data);
-        if (projRes.data[0]) {
+        if (projRes.data[0] && activeProjectId.current === null) {
+          activeProjectId.current = projRes.data[0].id;
           setActiveProject(projRes.data[0]);
           void refreshMissions(projRes.data[0].id);
         }
       }
       if (cfgRes.ok) setConfig(cfgRes.data);
       const secretsRes = await ipcInvoke('secrets.status', {});
+      if (cancelled) return;
       if (secretsRes.ok) setSecretStatus(secretsRes.data);
 
       setProbing(true);
       const probeRes = await ipcInvoke('providers.probe', {});
+      if (cancelled) return;
       if (probeRes.ok) setCapabilities(probeRes.data);
       setProbing(false);
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [refreshMissions]);
 
   useEffect(() => {
-    return onTriadEvent((evt) => {
+    const unsubscribe = onTriadEvent((evt) => {
       if (evt.missionId !== activeMissionId.current) return;
       setEvents((prev) => mergeEvents(prev, [evt]));
       if (
@@ -189,6 +202,12 @@ export function useTriadController() {
         });
       }
     });
+    return () => {
+      unsubscribe();
+      const subscriptionId = activeSubId.current;
+      activeSubId.current = null;
+      if (subscriptionId) void ipcInvoke('events.unsubscribe', { subscriptionId });
+    };
   }, [applyMissionDetail]);
 
   const openProject = async (path: string, initialize = false): Promise<boolean> => {
@@ -197,17 +216,21 @@ export function useTriadController() {
       reportError(res.error.message);
       return false;
     }
-    if (res.data.id !== activeProject?.id) resetMission();
+    if (res.data.id !== activeProjectId.current) resetMission();
+    activeProjectId.current = res.data.id;
     setActiveProject(res.data);
     const listRes = await ipcInvoke('project.list', {});
     if (listRes.ok) setProjects(listRes.data);
-    await refreshMissions(res.data.id);
+    if (activeProjectId.current === res.data.id) {
+      await refreshMissions(res.data.id);
+    }
     reportInfo(`Opened project "${res.data.name}".`);
     return true;
   };
 
   const selectProject = (proj: Project) => {
-    if (proj.id !== activeProject?.id) resetMission();
+    if (proj.id !== activeProjectId.current) resetMission();
+    activeProjectId.current = proj.id;
     setActiveProject(proj);
     void refreshMissions(proj.id);
   };
@@ -261,9 +284,10 @@ export function useTriadController() {
     prompt: string,
     providers?: MissionProviders,
   ): Promise<boolean> => {
-    if (!activeProject) return false;
+    const projectId = activeProjectId.current;
+    if (!projectId) return false;
     const created = await ipcInvoke('mission.create', {
-      projectId: activeProject.id,
+      projectId,
       prompt,
       providers,
     });
@@ -276,75 +300,90 @@ export function useTriadController() {
       reportError(planned.error.message);
       return false;
     }
-    await refreshMissions(activeProject.id);
-    await loadMissionDetail(created.data.id);
+    if (activeProjectId.current !== projectId) return true;
+    await refreshMissions(projectId);
+    if (activeProjectId.current === projectId) {
+      await loadMissionDetail(created.data.id);
+    }
     return true;
   };
 
   const regeneratePlan = async () => {
-    if (!detail) return;
-    const res = await ipcInvoke('mission.plan', { missionId: detail.mission.id });
+    const missionId = activeMissionId.current;
+    if (!missionId) return;
+    const res = await ipcInvoke('mission.plan', { missionId });
     if (!res.ok) return reportError(res.error.message);
-    await loadMissionDetail(detail.mission.id);
+    if (activeMissionId.current === missionId) await loadMissionDetail(missionId);
   };
 
   const approvePlan = async (revision: number, assignments?: Record<string, string>) => {
-    if (!detail) return;
+    const missionId = activeMissionId.current;
+    if (!missionId) return;
     const res = await ipcInvoke('mission.approvePlan', {
-      missionId: detail.mission.id,
+      missionId,
       revision,
       assignments,
     });
     if (!res.ok) return reportError(res.error.message);
-    await loadMissionDetail(detail.mission.id);
+    if (activeMissionId.current === missionId) await loadMissionDetail(missionId);
     reportInfo(`Approved Plan v${revision}. Ready to start execution.`);
   };
 
   const startMission = async (): Promise<boolean> => {
-    if (!detail) return false;
+    const missionId = activeMissionId.current;
+    if (!missionId) return false;
+    const existingKey = startKeys.current.get(missionId);
+    const idempotencyKey = existingKey ?? `start-${missionId}-${Date.now()}`;
+    startKeys.current.set(missionId, idempotencyKey);
     const res = await ipcInvoke('mission.start', {
-      missionId: detail.mission.id,
-      idempotencyKey: `start-${detail.mission.id}-${Date.now()}`,
+      missionId,
+      idempotencyKey,
     });
     if (!res.ok) {
       reportError(res.error.message);
       return false;
     }
-    await loadMissionDetail(detail.mission.id);
+    startKeys.current.delete(missionId);
+    if (activeMissionId.current === missionId) await loadMissionDetail(missionId);
     return true;
   };
 
   const pauseMission = async () => {
-    if (!detail) return;
-    const res = await ipcInvoke('mission.pause', { missionId: detail.mission.id });
+    const missionId = activeMissionId.current;
+    if (!missionId) return;
+    const res = await ipcInvoke('mission.pause', { missionId });
     if (!res.ok) return reportError(res.error.message);
-    await loadMissionDetail(detail.mission.id);
+    if (activeMissionId.current === missionId) await loadMissionDetail(missionId);
   };
 
   const cancelMission = async () => {
-    if (!detail) return;
-    const res = await ipcInvoke('mission.cancel', { missionId: detail.mission.id });
+    const missionId = activeMissionId.current;
+    if (!missionId) return;
+    const res = await ipcInvoke('mission.cancel', { missionId });
     if (!res.ok) return reportError(res.error.message);
-    await loadMissionDetail(detail.mission.id);
+    if (activeMissionId.current === missionId) await loadMissionDetail(missionId);
   };
 
   const resolveApproval = async (approvalId: string, decision: 'approved' | 'rejected') => {
+    const missionId = activeMissionId.current;
     const res = await ipcInvoke('approval.resolve', { approvalId, decision });
     if (!res.ok) return reportError(res.error.message);
-    if (detail) await loadMissionDetail(detail.mission.id);
+    if (missionId && activeMissionId.current === missionId) await loadMissionDetail(missionId);
     reportInfo(`Approval ${decision}.`);
   };
 
   const retryTask = async (taskId: string) => {
+    const missionId = activeMissionId.current;
     const res = await ipcInvoke('task.retry', { taskId });
     if (!res.ok) return reportError(res.error.message);
-    if (detail) await loadMissionDetail(detail.mission.id);
+    if (missionId && activeMissionId.current === missionId) await loadMissionDetail(missionId);
   };
 
   const cancelTask = async (taskId: string) => {
+    const missionId = activeMissionId.current;
     const res = await ipcInvoke('task.cancel', { taskId });
     if (!res.ok) return reportError(res.error.message);
-    if (detail) await loadMissionDetail(detail.mission.id);
+    if (missionId && activeMissionId.current === missionId) await loadMissionDetail(missionId);
   };
 
   const recordDecision = async (input: {
@@ -353,14 +392,15 @@ export function useTriadController() {
     choice: string;
     rationale: string;
   }) => {
-    if (!detail) return;
+    const missionId = activeMissionId.current;
+    if (!missionId) return;
     const res = await ipcInvoke('decision.record', {
-      missionId: detail.mission.id,
+      missionId,
       ...input,
       approver: 'user',
     });
     if (!res.ok) return reportError(res.error.message);
-    await loadMissionDetail(detail.mission.id);
+    if (activeMissionId.current === missionId) await loadMissionDetail(missionId);
     reportInfo(`Recorded ADR "${res.data.key}" v${res.data.revision}.`);
   };
 
@@ -374,13 +414,14 @@ export function useTriadController() {
   };
 
   const approveMerge = async (taskId: string, expectedBaseSha: string, expectedTaskSha: string) => {
+    const missionId = activeMissionId.current;
     const res = await ipcInvoke('integration.approve', {
       taskId,
       expectedBaseSha,
       expectedTaskSha,
     });
     if (!res.ok) return reportError(res.error.message);
-    if (detail) await loadMissionDetail(detail.mission.id);
+    if (missionId && activeMissionId.current === missionId) await loadMissionDetail(missionId);
     reportInfo(res.data.message);
   };
 
@@ -428,9 +469,12 @@ export function useTriadController() {
   const deleteProjectData = async (projectId: string) => {
     const res = await ipcInvoke('project.deleteData', { projectId });
     if (!res.ok) return reportError(res.error.message);
-    setActiveProject(null);
-    resetMission();
-    setMissions([]);
+    if (activeProjectId.current === projectId) {
+      activeProjectId.current = null;
+      setActiveProject(null);
+      resetMission();
+      setMissions([]);
+    }
     const list = await ipcInvoke('project.list', {});
     if (list.ok) setProjects(list.data);
     reportInfo('Deleted Triad project database records (source Git repository untouched).');

@@ -21,6 +21,9 @@ export class SqliteConnection {
   }
 
   pragma(statement: string): unknown {
+    if (!/^[a-zA-Z0-9_]+(?:\s*=\s*[a-zA-Z0-9_]+)?$/.test(statement.trim())) {
+      throw new Error(`Invalid SQLite PRAGMA statement: ${statement}`);
+    }
     const row = this.db.prepare(`PRAGMA ${statement}`).get() as Record<string, unknown> | undefined;
     if (!row) return undefined;
     const values = Object.values(row);

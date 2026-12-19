@@ -51,17 +51,28 @@ export function CommandCenterScreen({
   onSelectTask,
 }: CommandCenterScreenProps) {
   const [eventFilter, setEventFilter] = useState('');
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  const runAction = async (key: string, fn: () => Promise<void>) => {
+    setBusyAction(key);
+    try {
+      await fn();
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const filteredEvents = useMemo(() => {
     const q = eventFilter.trim().toLowerCase();
-    const slice = events.slice(-150).reverse();
-    if (!q) return slice;
-    return slice.filter(
-      (e) =>
-        e.type.toLowerCase().includes(q) ||
-        e.actor.toLowerCase().includes(q) ||
-        JSON.stringify(e.payload).toLowerCase().includes(q),
-    );
+    const matched = q
+      ? events.filter(
+          (e) =>
+            e.type.toLowerCase().includes(q) ||
+            e.actor.toLowerCase().includes(q) ||
+            JSON.stringify(e.payload).toLowerCase().includes(q),
+        )
+      : events;
+    return matched.slice(-150).reverse();
   }, [events, eventFilter]);
 
   if (!detail) {
@@ -101,12 +112,19 @@ export function CommandCenterScreen({
         actions={
           <>
             {(status === 'awaiting_approval' || status === 'paused') && (
-              <Button variant="primary" onClick={() => void onStartMission()}>
+              <Button
+                variant="primary"
+                disabled={busyAction !== null}
+                onClick={() => void runAction('start', onStartMission)}
+              >
                 <Play /> {status === 'paused' ? 'Resume' : 'Start'}
               </Button>
             )}
             {status === 'executing' && (
-              <Button onClick={() => void onPauseMission()}>
+              <Button
+                disabled={busyAction !== null}
+                onClick={() => void runAction('pause', onPauseMission)}
+              >
                 <Pause /> Pause
               </Button>
             )}
@@ -150,13 +168,23 @@ export function CommandCenterScreen({
                     <div className="flex items-center gap-2">
                       <Button
                         variant="danger"
-                        onClick={() => void onResolveApproval(a.id, 'rejected')}
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          void runAction(`reject:${a.id}`, () =>
+                            onResolveApproval(a.id, 'rejected'),
+                          )
+                        }
                       >
                         Reject
                       </Button>
                       <Button
                         variant="primary"
-                        onClick={() => void onResolveApproval(a.id, 'approved')}
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          void runAction(`approve:${a.id}`, () =>
+                            onResolveApproval(a.id, 'approved'),
+                          )
+                        }
                       >
                         Approve
                       </Button>

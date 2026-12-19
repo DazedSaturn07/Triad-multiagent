@@ -2,7 +2,7 @@
 
 Triad is a Windows-tested Electron application with an orchestration engine shared across providers.
 
-1. Install Node.js 22.16+ or Node.js 24 and Git 2.38+.
+1. Install Node.js 22.16+ or Node.js 24 and Git 2.38+ (CI currently tests Node 22).
 2. Run `npm ci` and `npm run build`.
 3. Run `npm run dev` to work on the desktop app. Use **Settings → Execution → Offline mock workers** for a full workflow without provider credentials.
 4. Run `npm run lint`, `npm run format:check`, `npm run typecheck`, and `npm run test:all` before opening a pull request. Run `npm run test:coverage` to inspect unit-test coverage.

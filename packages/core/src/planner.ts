@@ -181,28 +181,49 @@ export async function tryRunLiveCritique(params: {
   }
 }
 
+function escapePlanMd(value: string): string {
+  return value
+    .replace(/[\r\n]+/g, ' ')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
+}
+
+function normalizeHint(hint: string): string {
+  return hint
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+function hintsOverlap(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
 export function formatPlanMarkdown(plan: Plan, critiques: readonly CritiqueReport[]): string {
   const lines: string[] = [
     `# Mission Plan — Revision ${plan.revision}`,
     '',
-    plan.summary,
+    escapePlanMd(plan.summary),
     '',
     '## Task DAG',
     '',
   ];
 
   for (const t of plan.tasks) {
-    const deps = t.dependencies.length > 0 ? t.dependencies.join(', ') : 'none';
+    const deps = t.dependencies.length > 0 ? t.dependencies.map(escapePlanMd).join(', ') : 'none';
     const provider = t.providerPreference ?? 'auto';
-    lines.push(`### ${t.id}: ${t.title} (${provider})`);
-    lines.push(`- **Objective:** ${t.objective}`);
+    lines.push(`### ${escapePlanMd(t.id)}: ${escapePlanMd(t.title)} (${escapePlanMd(provider)})`);
+    lines.push(`- **Objective:** ${escapePlanMd(t.objective)}`);
     lines.push(`- **Dependencies:** ${deps}`);
     if (t.fileOwnershipHints && t.fileOwnershipHints.length > 0) {
-      lines.push(`- **Ownership hints:** ${t.fileOwnershipHints.join(', ')}`);
+      lines.push(`- **Ownership hints:** ${t.fileOwnershipHints.map(escapePlanMd).join(', ')}`);
     }
     lines.push('- **Acceptance criteria:**');
     for (const c of t.acceptanceCriteria) {
-      lines.push(`  - ${c}`);
+      lines.push(`  - ${escapePlanMd(c)}`);
     }
     lines.push('');
   }
@@ -210,7 +231,7 @@ export function formatPlanMarkdown(plan: Plan, critiques: readonly CritiqueRepor
   if (plan.questions.length > 0) {
     lines.push('## Open Questions');
     for (const q of plan.questions) {
-      lines.push(`- ${q}`);
+      lines.push(`- ${escapePlanMd(q)}`);
     }
     lines.push('');
   }
@@ -218,11 +239,11 @@ export function formatPlanMarkdown(plan: Plan, critiques: readonly CritiqueRepor
   if (critiques.length > 0) {
     lines.push('## Independent Critiques');
     for (const c of critiques) {
-      lines.push(`### Critic: ${c.criticId} (${c.provider})`);
-      lines.push(c.summary);
+      lines.push(`### Critic: ${escapePlanMd(c.criticId)} (${escapePlanMd(c.provider)})`);
+      lines.push(escapePlanMd(c.summary));
       for (const f of c.findings) {
         lines.push(
-          `- **[${f.severity.toUpperCase()}]** (${f.impactedTaskId ?? 'plan'}): ${f.issue} — _Fix:_ ${f.correction}`,
+          `- **[${f.severity.toUpperCase()}]** (${escapePlanMd(f.impactedTaskId ?? 'plan')}): ${escapePlanMd(f.issue)} — _Fix:_ ${escapePlanMd(f.correction)}`,
         );
       }
       lines.push('');
@@ -320,13 +341,36 @@ export function runIndependentCritiques(plan: Plan): [CritiqueReport, CritiqueRe
 
   // Critic 1: Security, isolation & contract dependency audit
   const securityFindings: CritiqueFinding[] = [];
-  const ownershipMap = new Map<string, string[]>();
-  for (const t of plan.tasks) {
-    for (const hint of t.fileOwnershipHints ?? []) {
-      const owners = ownershipMap.get(hint) ?? [];
-      owners.push(t.id);
-      ownershipMap.set(hint, owners);
+  const taskHints = plan.tasks.map((t) => ({
+    id: t.id,
+    hints: (t.fileOwnershipHints ?? []).map(normalizeHint).filter(Boolean),
+  }));
+  const reportedOverlaps = new Set<string>();
+  for (let i = 0; i < taskHints.length; i += 1) {
+    const a = taskHints[i];
+    if (!a) continue;
+    for (let j = i + 1; j < taskHints.length; j += 1) {
+      const b = taskHints[j];
+      if (!b) continue;
+      const overlap = a.hints.find((ha) => b.hints.some((hb) => hintsOverlap(ha, hb)));
+      if (overlap) {
+        const key = `${a.id}:${b.id}`;
+        if (!reportedOverlaps.has(key)) {
+          reportedOverlaps.add(key);
+          securityFindings.push({
+            id: randomUUID(),
+            severity: 'high',
+            impactedTaskId: b.id,
+            evidence: `Tasks ${a.id}, ${b.id} have overlapping fileOwnershipHints ("${overlap}").`,
+            issue:
+              'Parallel tasks editing overlapping paths increase integration merge conflict risk.',
+            correction: 'Split ownership hints or sequence dependent tasks explicitly in the DAG.',
+          });
+        }
+      }
     }
+  }
+  for (const t of plan.tasks) {
     if (t.acceptanceCriteria.every((c) => !/test|verif|typecheck|commit/i.test(c))) {
       securityFindings.push({
         id: randomUUID(),
@@ -335,18 +379,6 @@ export function runIndependentCritiques(plan: Plan): [CritiqueReport, CritiqueRe
         evidence: `Task ${t.id} acceptanceCriteria lacks explicit verification/test check.`,
         issue: 'Weak verification criteria can allow unverified changes into review.',
         correction: 'Require explicit test execution or typecheck evidence before review approval.',
-      });
-    }
-  }
-  for (const [pathHint, owners] of ownershipMap.entries()) {
-    if (owners.length > 1) {
-      securityFindings.push({
-        id: randomUUID(),
-        severity: 'high',
-        impactedTaskId: owners[1] ?? null,
-        evidence: `Tasks ${owners.join(', ')} share fileOwnershipHint "${pathHint}".`,
-        issue: 'Parallel tasks editing overlapping paths increase integration merge conflict risk.',
-        correction: 'Split ownership hints or sequence dependent tasks explicitly in the DAG.',
       });
     }
   }
@@ -372,7 +404,7 @@ export function runIndependentCritiques(plan: Plan): [CritiqueReport, CritiqueRe
       id: randomUUID(),
       severity: 'medium',
       impactedTaskId: null,
-      evidence: `${roots.length} independent root tasks exceed Triad concurrency cap of 3.`,
+      evidence: `${roots.length} independent root tasks exceed the default concurrency cap of 3.`,
       issue: 'Too many uncoordinated root tasks can cause early architectural drift.',
       correction: 'Anchor shared interfaces in a single upstream contract task.',
     });

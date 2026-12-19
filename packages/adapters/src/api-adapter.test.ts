@@ -354,4 +354,51 @@ describe('ApiModelAdapter runs', () => {
     const slow = await run(adapter(), true, task({ timeoutSeconds: 1 }));
     expect(slow.outcome.status).toBe('timed_out');
   });
+
+  it('rejects invalid base URLs in constructor and blocks hardlink overwrites', async () => {
+    expect(
+      () =>
+        new ApiModelAdapter({
+          id: 'bad',
+          label: 'Bad',
+          protocol: 'openai',
+          baseUrl: 'http://public.example.com/v1',
+          model: 'm',
+        }),
+    ).toThrow(/Invalid API base URL/);
+
+    const outside = mkdtempSync(join(tmpdir(), 'triad-api-ext-'));
+    try {
+      const extFile = join(outside, 'secret.txt');
+      writeFileSync(extFile, 'original-outside', 'utf8');
+      const linkPath = join(workDir, 'linked.txt');
+      let linked = false;
+      try {
+        const fsMod = await import('node:fs');
+        fsMod.linkSync(extFile, linkPath);
+        linked = true;
+      } catch {
+        // Skip only if filesystem forbids hardlinks.
+      }
+      if (linked) {
+        handler = (_req, res) =>
+          json(
+            res,
+            200,
+            chat(
+              JSON.stringify({
+                summary: 'overwrite',
+                files: [{ path: 'linked.txt', action: 'write', content: 'pwned' }],
+              }),
+            ),
+          );
+        const res = await run(adapter(), false);
+        expect(res.outcome.status).toBe('failed');
+        expect(res.outcome.errorClass).toBe('unsafe_action');
+        expect(readFileSync(extFile, 'utf8')).toBe('original-outside');
+      }
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
 });

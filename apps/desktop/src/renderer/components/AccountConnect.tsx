@@ -43,7 +43,21 @@ export function AccountConnect({
   const [starting, setStarting] = useState(false);
   const [installing, setInstalling] = useState(false);
   const lastFinished = useRef('');
+  const mountedRef = useRef(true);
+  const onReloadRef = useRef(onReload);
+  const lastFocusRefresh = useRef(0);
+  const pollInFlight = useRef(false);
+  useEffect(() => {
+    onReloadRef.current = onReload;
+  }, [onReload]);
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    [],
+  );
   const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
+  const flowActive = starting || flow?.phase === 'waiting' || flow?.phase === 'testing';
   const busy =
     starting || installing || changing || flow?.phase === 'waiting' || flow?.phase === 'testing';
   const request = useRef(0);
@@ -59,7 +73,12 @@ export function AccountConnect({
 
   useEffect(() => {
     void refresh();
-    const onFocus = () => void refresh();
+    lastFocusRefresh.current = Date.now();
+    const onFocus = () => {
+      if (Date.now() - lastFocusRefresh.current < 15_000) return;
+      lastFocusRefresh.current = Date.now();
+      void refresh();
+    };
     window.addEventListener('focus', onFocus);
     return () => {
       request.current += 1;
@@ -70,24 +89,35 @@ export function AccountConnect({
   useEffect(() => {
     let mounted = true;
     const check = async () => {
-      const result = await ipcInvoke('accounts.status', {});
-      if (!mounted || !result.ok) return;
-      setFlow(result.data);
-      if (result.data && ['connected', 'failed'].includes(result.data.phase)) {
-        const key = [result.data.providerId, result.data.phase, result.data.message].join('|');
-        if (lastFinished.current !== key) {
-          lastFinished.current = key;
-          await Promise.all([onReload(), refresh()]);
+      if (pollInFlight.current) return;
+      pollInFlight.current = true;
+      try {
+        const result = await ipcInvoke('accounts.status', {});
+        if (!mounted || !result.ok) return;
+        setFlow(result.data);
+        if (result.data && ['connected', 'failed'].includes(result.data.phase)) {
+          const key = [result.data.providerId, result.data.phase, result.data.message].join('|');
+          if (lastFinished.current !== key) {
+            lastFinished.current = key;
+            await Promise.all([onReloadRef.current(), refresh()]);
+          }
         }
+      } finally {
+        pollInFlight.current = false;
       }
     };
     void check();
+    if (!flowActive) {
+      return () => {
+        mounted = false;
+      };
+    }
     const timer = window.setInterval(() => void check(), 900);
     return () => {
       mounted = false;
       window.clearInterval(timer);
     };
-  }, [onReload, refresh]);
+  }, [flowActive, refresh]);
 
   const start = async (vendor: SubscriptionVendor, providerId?: string) => {
     setStarting(true);
@@ -112,10 +142,11 @@ export function AccountConnect({
     setError('');
     try {
       const result = await ipcInvoke('accounts.install', { vendor });
+      if (!mountedRef.current) return;
       if (result.ok) await start(vendor);
       else setError(result.error.message);
     } finally {
-      setInstalling(false);
+      if (mountedRef.current) setInstalling(false);
     }
   };
 
@@ -262,7 +293,12 @@ export function AccountConnect({
               <Button
                 variant={isWindows ? 'secondary' : 'primary'}
                 disabled={installing}
-                onClick={() => void ipcInvoke('accounts.installHelp', { vendor: missing })}
+                onClick={() => {
+                  void ipcInvoke('accounts.installHelp', { vendor: missing }).then((res) => {
+                    if (!res.ok) setError(res.error.message);
+                    else if (!res.data) setError('Could not open the installation guide.');
+                  });
+                }}
               >
                 <ArrowUpRight /> Open installation guide
               </Button>
@@ -281,7 +317,12 @@ export function AccountConnect({
               <Button
                 variant="primary"
                 disabled={!flow.canOpenBrowser}
-                onClick={() => void ipcInvoke('accounts.openBrowser', {})}
+                onClick={() => {
+                  void ipcInvoke('accounts.openBrowser', {}).then((res) => {
+                    if (!res.ok) setError(res.error.message);
+                    else if (!res.data) setError('Sign-in page is not ready yet.');
+                  });
+                }}
               >
                 <ArrowUpRight /> Open sign-in page
               </Button>
@@ -291,8 +332,13 @@ export function AccountConnect({
                   onSubmit={(event) => {
                     event.preventDefault();
                     const entered = code.trim();
-                    if (entered) void ipcInvoke('accounts.code', { code: entered });
-                    setCode('');
+                    if (!entered) return;
+                    void ipcInvoke('accounts.code', { code: entered }).then((res) => {
+                      if (!res.ok) setError(res.error.message);
+                      else if (!res.data)
+                        setError('Could not submit code. Check that sign-in is waiting for one.');
+                      else setCode('');
+                    });
                   }}
                 >
                   <label className="text-xs text-fg-muted">
@@ -310,7 +356,14 @@ export function AccountConnect({
                   </Button>
                 </form>
               )}
-              <Button variant="ghost" onClick={() => void ipcInvoke('accounts.cancel', {})}>
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  void ipcInvoke('accounts.cancel', {}).then((res) => {
+                    if (!res.ok) setError(res.error.message);
+                  });
+                }}
+              >
                 <X /> Cancel
               </Button>
             </div>

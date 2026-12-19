@@ -315,4 +315,43 @@ describe('TypedIpcRouter security and validation', () => {
     expect(missing.ok).toBe(false);
     if (!missing.ok) expect(missing.error.code).toBe('PROVIDER_NOT_FOUND');
   });
+
+  it('defaults decision approver to user and caps event subscriptions', async () => {
+    const { router, dir } = setup();
+    const folder = join(dir, 'cap-proj');
+    mkdirSync(folder);
+    const project = await router.handle('project.open', { path: folder });
+    expect(project.ok).toBe(true);
+    if (!project.ok) return;
+    const mission = await router.handle('mission.create', {
+      projectId: project.data.id,
+      prompt: 'Cap test',
+    });
+    expect(mission.ok).toBe(true);
+    if (!mission.ok) return;
+    const decision = await router.handle('decision.record', {
+      missionId: mission.data.id,
+      key: 'auth',
+      question: 'Q',
+      choice: 'C',
+      rationale: 'R',
+      approver: 'spoofed-admin',
+    });
+    expect(decision.ok && decision.data.approver).toBe('user');
+
+    for (let i = 0; i < 32; i += 1) {
+      const sub = await router.handle('events.subscribe', {
+        missionId: mission.data.id,
+        sinceSequence: 0,
+      });
+      expect(sub.ok).toBe(true);
+    }
+    const overflow = await router.handle('events.subscribe', {
+      missionId: mission.data.id,
+      sinceSequence: 0,
+    });
+    expect(overflow.ok).toBe(false);
+    if (!overflow.ok) expect(overflow.error.code).toBe('SUBSCRIPTION_LIMIT_REACHED');
+    router.cleanupAllSubscriptions();
+  });
 });

@@ -403,4 +403,74 @@ describe('SqliteTriadRepository integration', () => {
     expect(remainingIds.has(eph.id)).toBe(false);
     expect(remainingIds.has(audit.id)).toBe(true);
   });
+
+  it('purges FTS5 entries on deleteProjectData and normalizes overlapping ownership hints', () => {
+    repo.upsertProject({ id: 'p-fts', name: 'FTS', repoPath: 'X:/fts', defaultBranch: 'main' });
+    repo.createMission({ id: 'm-fts', projectId: 'p-fts', prompt: 'Demo' });
+    repo.createContextRecord({
+      id: 'ctx-fts',
+      projectId: 'p-fts',
+      missionId: 'm-fts',
+      taskId: null,
+      kind: 'note',
+      title: 'UniqueSecretToken',
+      bodyOrPath: 'confidential phrase café',
+      sha256: 'c'.repeat(64),
+      sourceEventId: null,
+      sourceCommit: null,
+      revision: 1,
+      verificationStatus: 'verified',
+      confidence: 1,
+    });
+    expect(repo.searchContextRecords('p-fts', 'café', Number.NaN)).toHaveLength(1);
+    expect(repo.deleteProjectData('p-fts')).toBe(true);
+    const ftsLeft = repo.conn.get<{ c: number }>(
+      'SELECT COUNT(*) as c FROM context_records_fts WHERE project_id = ?',
+      'p-fts',
+    );
+    expect(ftsLeft?.c).toBe(0);
+
+    repo.upsertProject({ id: 'p-ov', name: 'OV', repoPath: 'X:/ov', defaultBranch: 'main' });
+    repo.createMission({ id: 'm-ov', projectId: 'p-ov', prompt: 'Demo' });
+    repo.createTasksForMission('m-ov', [
+      {
+        id: 't-a',
+        missionId: 'm-ov',
+        title: 'A',
+        objective: 'A',
+        acceptanceCriteria: ['ok'],
+        fileOwnershipHints: ['src/api'],
+        status: 'ready',
+        priority: 10,
+        providerPreference: 'auto',
+        dependencies: [],
+      },
+      {
+        id: 't-b',
+        missionId: 'm-ov',
+        title: 'B',
+        objective: 'B',
+        acceptanceCriteria: ['ok'],
+        fileOwnershipHints: ['./src\\api/users.ts'],
+        status: 'ready',
+        priority: 9,
+        providerPreference: 'auto',
+        dependencies: [],
+      },
+      {
+        id: 't-c',
+        missionId: 'm-ov',
+        title: 'C',
+        objective: 'C',
+        acceptanceCriteria: ['ok'],
+        fileOwnershipHints: ['docs/readme.md'],
+        status: 'ready',
+        priority: 8,
+        providerPreference: 'auto',
+        dependencies: [],
+      },
+    ]);
+    const leased = repo.leaseNextReadyTasks('m-ov', 3, 'scheduler', true);
+    expect(leased.map((t) => t.id)).toEqual(['t-a', 't-c']);
+  });
 });

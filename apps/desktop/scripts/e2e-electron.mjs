@@ -1,7 +1,8 @@
 /* global process, console, setTimeout, clearTimeout */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { terminateProcessTree } from '@triad/core';
@@ -11,9 +12,7 @@ const desktopDir = resolve(__dirname, '..');
 const rootDir = resolve(desktopDir, '..', '..');
 const require = createRequire(import.meta.url);
 const electronExe = String(require('electron'));
-const fixtureRoot = resolve(rootDir, '.triad');
-mkdirSync(fixtureRoot, { recursive: true });
-const workDir = mkdtempSync(resolve(fixtureRoot, 'e2e-'));
+const workDir = mkdtempSync(resolve(tmpdir(), 'triad-e2e-'));
 const resultFile = resolve(workDir, 'result.json');
 
 const e2eDriverScript = `
@@ -52,6 +51,7 @@ async function waitFor(fn, timeoutMs = 20000) {
   fs.mkdirSync(dataDir, { recursive: true });
 
   let repo;
+  let orch;
   try {
     // 1. Initialize disposable Git repository
     await runGit(repoDir, ['init', '-b', 'main']);
@@ -64,7 +64,7 @@ async function waitFor(fn, timeoutMs = 20000) {
     // 2. Boot Triad's backend using Electron's embedded Node runtime.
     repo = new SqliteTriadRepository(path.join(dataDir, 'triad.db'));
     const git = new GitWorktreeManager();
-    const orch = new TriadOrchestrator({
+    orch = new TriadOrchestrator({
       repo,
       git,
       adapters: new Map([['mock', new MockAgentAdapter({ delayMs: 25 })]]),
@@ -180,6 +180,7 @@ async function waitFor(fn, timeoutMs = 20000) {
     }));
     process.exitCode = 1;
   } finally {
+    try { await orch?.shutdown(); } catch {}
     try { repo?.close(); } catch {}
   }
 })();
@@ -229,5 +230,9 @@ try {
   console.error('Electron E2E FAILED:', error);
   process.exitCode = 1;
 } finally {
-  rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  try {
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    // Never mask E2E pass/fail exit code with transient Windows temp locks.
+  }
 }

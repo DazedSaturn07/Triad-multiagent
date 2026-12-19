@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { shell } from 'electron';
 import {
@@ -60,9 +60,17 @@ const LOGIN_HOSTS: Record<SubscriptionVendor, ReadonlySet<string>> = {
 
 export function providerLoginUrl(output: string, vendor: SubscriptionVendor): string | null {
   for (const match of stripVTControlCharacters(output).matchAll(/https:\/\/[^\s<>"]+/g)) {
+    const cleaned = match[0].replace(/[)'"\],.;:!?]+$/, '');
     try {
-      const url = new URL(match[0]);
-      if (!LOGIN_HOSTS[vendor].has(url.hostname) || url.port || url.username || url.password)
+      const url = new URL(cleaned);
+      if (
+        url.protocol !== 'https:' ||
+        !LOGIN_HOSTS[vendor].has(url.hostname) ||
+        url.port ||
+        url.username ||
+        url.password ||
+        url.hash
+      )
         continue;
       if (!/\/(?:oauth2?|authorize|device)(?:\/|$)/i.test(url.pathname)) continue;
       if (vendor === 'antigravity') {
@@ -84,6 +92,7 @@ interface ActiveLogin {
   timer: NodeJS.Timeout;
   url: string | null;
   name?: string;
+  createdProfileDir?: string;
 }
 
 function isIsolated(profile: CliProviderConfig): boolean {
@@ -232,6 +241,10 @@ export class AccountSignIn {
             p.id === id ? { ...profile, enabled: false, accountName: undefined } : p,
           );
       this.orchestrator.updateConfig({ ...config, providers });
+      if (isIsolated(profile)) {
+        const dir = profile.codexHome ?? profile.claudeHome ?? profile.antigravityHome;
+        this.removeManagedProfileDir(dir);
+      }
       this.flow = null;
       return true;
     } finally {
@@ -320,7 +333,10 @@ export class AccountSignIn {
     // launches its Node entry directly, so no shell ever interprets these arguments.
     const profileRoot = join(this.dataDir, 'accounts');
     mkdirSync(profileRoot, { recursive: true, mode: 0o700 });
-    const profileDir = saved ? profileRoot : mkdtempSync(join(profileRoot, id + '-'));
+    const createdProfileDir = saved ? undefined : mkdtempSync(join(profileRoot, id + '-'));
+    const savedDir = saved?.codexHome ?? saved?.claudeHome ?? saved?.antigravityHome;
+    const profileDir =
+      createdProfileDir ?? (savedDir && existsSync(savedDir) ? savedDir : profileRoot);
     const profile: CliProviderConfig = {
       ...saved,
       id,
@@ -335,25 +351,33 @@ export class AccountSignIn {
       ...(!saved && vendor === 'claude' ? { claudeHome: profileDir } : {}),
       ...(!saved && vendor === 'antigravity' ? { antigravityHome: profileDir } : {}),
     };
-    if (profile.codexHome) mkdirSync(profile.codexHome, { recursive: true });
-    if (profile.claudeHome) mkdirSync(profile.claudeHome, { recursive: true });
-    if (profile.antigravityHome)
-      mkdirSync(profile.antigravityHome, { recursive: true, mode: 0o700 });
-    if (!saved && vendor === 'codex' && process.platform === 'win32' && profile.codexHome) {
-      const path = join(profile.codexHome, 'config.toml');
-      if (!existsSync(path)) writeFileSync(path, '[features]\nprefer_mxc = true\n', { flag: 'wx' });
-    }
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      if (profile.codexHome) mkdirSync(profile.codexHome, { recursive: true, mode: 0o700 });
+      if (profile.claudeHome) mkdirSync(profile.claudeHome, { recursive: true, mode: 0o700 });
+      if (profile.antigravityHome)
+        mkdirSync(profile.antigravityHome, { recursive: true, mode: 0o700 });
+      if (!saved && vendor === 'codex' && process.platform === 'win32' && profile.codexHome) {
+        const path = join(profile.codexHome, 'config.toml');
+        if (!existsSync(path))
+          writeFileSync(path, '[features]\nprefer_mxc = true\n', { flag: 'wx' });
+      }
 
-    const child = spawn(target.command, [...target.prefixArgs, ...catalog.args], {
-      cwd: profileDir,
-      env: { ...process.env, ...target.env, ...cliProfileEnvironment(vendor, profile) },
-      windowsHide: true,
-      stdio: 'pipe',
-      detached: process.platform !== 'win32',
-    });
+      child = spawn(target.command, [...target.prefixArgs, ...catalog.args], {
+        cwd: profileDir,
+        env: { ...process.env, ...target.env, ...cliProfileEnvironment(vendor, profile) },
+        windowsHide: true,
+        stdio: 'pipe',
+        detached: process.platform !== 'win32',
+      });
+    } catch (err) {
+      this.removeManagedProfileDir(createdProfileDir);
+      throw err;
+    }
     const login: ActiveLogin = {
       child,
       url: null,
+      createdProfileDir,
       timer: setTimeout(() => {
         if (this.active !== login) return;
         this.fail(login, 'Sign-in timed out. Start a new sign-in to try again.');
@@ -373,15 +397,19 @@ export class AccountSignIn {
     let tail = '';
     const consume = (chunk: string) => {
       if (this.active !== login || !this.flow) return;
-      tail = (tail + chunk).slice(-8192);
-      // Match only complete output lines so the link cannot be clipped between chunks.
-      const complete = tail.slice(0, tail.lastIndexOf('\n') + 1);
+      tail = (tail + chunk.replace(/\r/g, '\n')).slice(-8192);
+      const newlineIdx = tail.lastIndexOf('\n');
+      const complete = newlineIdx >= 0 ? tail.slice(0, newlineIdx + 1) : '';
       if (complete) {
         login.url ??= providerLoginUrl(complete, vendor);
         const success = stripVTControlCharacters(complete).match(
           /(?:logged|signed) in as [^\r\n]+/i,
         );
         if (success) login.name ??= accountEmail(success[0]);
+      }
+      // Also inspect the current partial line for OAuth links when CLIs omit a trailing newline.
+      if (!login.url) {
+        login.url = providerLoginUrl(tail, vendor);
       }
       this.flow = {
         ...this.flow,
@@ -449,10 +477,24 @@ export class AccountSignIn {
     return true;
   }
 
+  private removeManagedProfileDir(dir: string | undefined): void {
+    if (!dir) return;
+    try {
+      const root = resolve(this.dataDir, 'accounts');
+      const resolved = resolve(dir);
+      const rel = relative(root, resolved);
+      if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) return;
+      rmSync(resolved, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch {
+      // Best-effort cleanup of isolated profile directory.
+    }
+  }
+
   private fail(login: ActiveLogin, message: string): void {
     if (this.active !== login || !this.flow) return;
     clearTimeout(login.timer);
     this.active = null;
+    this.removeManagedProfileDir(login.createdProfileDir);
     this.flow = { ...this.flow, phase: 'failed', canOpenBrowser: false, needsCode: false, message };
   }
 
@@ -478,6 +520,7 @@ export class AccountSignIn {
     try {
       const auth = await readCliAccount(base.vendor, this.resolveCli(base.vendor, profile));
       if (auth.status === 'signed_out') {
+        this.removeManagedProfileDir(login.createdProfileDir);
         this.flow = {
           ...base,
           phase: 'failed',
@@ -497,6 +540,7 @@ export class AccountSignIn {
         message: 'Account connected.',
       };
     } catch {
+      this.removeManagedProfileDir(login.createdProfileDir);
       this.flow = {
         ...base,
         phase: 'failed',

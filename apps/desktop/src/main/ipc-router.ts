@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   IpcSchemas,
   sanitizeStreamText,
+  sanitizeUnknownPayload,
   type ApiError,
   type EventRecord,
   type IpcChannel,
@@ -27,6 +28,8 @@ export interface IpcRouterOptions {
   /** Called after a key is stored or removed, so the host can refresh provider status. */
   readonly onSecretsChanged?: (providerId: string) => void;
 }
+
+const MAX_SUBSCRIPTIONS = 32;
 
 export class TypedIpcRouter {
   private readonly orchestrator: TriadOrchestrator;
@@ -225,11 +228,11 @@ export class TypedIpcRouter {
       }
       case 'approval.resolve': {
         const r = req as IpcRequest<'approval.resolve'>;
-        return this.orchestrator.resolveApproval(r.approvalId, r.decision, r.actor);
+        return this.orchestrator.resolveApproval(r.approvalId, r.decision, undefined);
       }
       case 'decision.record': {
         const r = req as IpcRequest<'decision.record'>;
-        return this.orchestrator.recordDecision(r);
+        return this.orchestrator.recordDecision({ ...r, approver: 'user' });
       }
       case 'context.list': {
         const r = req as IpcRequest<'context.list'>;
@@ -254,6 +257,13 @@ export class TypedIpcRouter {
       }
       case 'events.subscribe': {
         const r = req as IpcRequest<'events.subscribe'>;
+        if (this.subscriptions.size >= MAX_SUBSCRIPTIONS) {
+          throw new OrchestratorError(
+            'SUBSCRIPTION_LIMIT_REACHED',
+            'Too many active event subscriptions.',
+            true,
+          );
+        }
         const subscriptionId = randomUUID();
         const replayed = this.orchestrator.repo.listEvents(r.missionId, r.sinceSequence, 500);
         const unsub = this.orchestrator.eventBus.subscribe(r.missionId, (evt) => {
@@ -303,7 +313,9 @@ export class TypedIpcRouter {
         code: err.code,
         message: sanitizeStreamText(err.message, 2000),
         retryable: err.retryable,
-        details: err.details,
+        details: err.details
+          ? (sanitizeUnknownPayload(err.details) as Record<string, unknown>)
+          : undefined,
       };
     }
     if (err instanceof StateTransitionError) {

@@ -13,7 +13,7 @@
     "build:main": "tsc -p tsconfig.main.json && tsc -p tsconfig.preload.json",
     "build": "npm run build:main && npm run build:renderer",
     "package:win": "electron-builder --win --x64 --publish never",
-    "package:win:dir": "electron-builder --win --x64 --dir",
+    "package:win:dir": "electron-builder --win --x64 --dir --publish never",
     "start": "electron .",
     "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.preload.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""

@@ -1,6 +1,7 @@
 {
   "appId": "local.triad.orchestrator",
   "productName": "Triad",
+  "publish": null,
   "directories": {
     "output": "release"
   },

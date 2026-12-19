@@ -79,11 +79,12 @@ A provider is any configured source of model work. Each enabled provider becomes
 
 ### 3.2 CLI invocation
 
-| CLI         | Command                                                                                      | Read-only      | Write                |
-| ----------- | -------------------------------------------------------------------------------------------- | -------------- | -------------------- |
-| Codex CLI   | `codex exec --json --color never --skip-git-repo-check [-m model] -C <worktree> -s <mode> -` | `-s read-only` | `-s workspace-write` |
-| Claude Code | `claude -p --output-format stream-json --verbose --permission-mode <mode> [--model model]`   | `plan`         | `acceptEdits`        |
-| Gemini CLI  | `gemini -p "…" -o stream-json --approval-mode <mode> [-m model]`                             | `plan`         | `auto_edit`          |
+| CLI                 | Command                                                                                      | Read-only      | Write                |
+| ------------------- | -------------------------------------------------------------------------------------------- | -------------- | -------------------- |
+| Codex CLI           | `codex exec --json --color never --skip-git-repo-check [-m model] -C <worktree> -s <mode> -` | `-s read-only` | `-s workspace-write` |
+| Claude Code         | `claude -p --output-format stream-json --verbose --permission-mode <mode> [--model model]`   | `plan`         | `acceptEdits`        |
+| Antigravity CLI     | `agy --input-format stream-json --output-format stream-json --mode <mode> [--model model]`   | `plan`         | `accept-edits`       |
+| Gemini CLI (legacy) | `gemini -p "…" -o stream-json --approval-mode <mode> [-m model]`                             | `plan`         | `auto_edit`          |
 
 All prompts are sent on stdin, which avoids the 32,767-character command-line limit on Windows. Gemini CLI appends its `-p` argument to stdin input. Every process is spawned with `shell: false`; Windows `.cmd` shims are resolved to their Node entry point.
 
@@ -201,11 +202,13 @@ SQLite with WAL, foreign keys, UUID identifiers, and ISO 8601 UTC timestamps.
 | `merge_attempts`     | SHAs before and after, conflicts, check results                               |
 | `agent_capabilities` | Latest probe or test result per provider                                      |
 
-| Migration | Change                                                        |
-| --------- | ------------------------------------------------------------- |
-| 1         | All tables and indexes                                        |
-| 2         | FTS5 index on context records, with sync triggers             |
-| 3         | Rebuilds the FTS index for records created before migration 2 |
+| Migration | Change                                                          |
+| --------- | --------------------------------------------------------------- |
+| 1         | All tables and indexes                                          |
+| 2         | FTS5 index on context records, with sync triggers               |
+| 3         | Rebuilds the FTS index for records created before migration 2   |
+| 4         | Mission provider assignments (`missions.providers_json`)        |
+| 5         | Event query indexes (`created_at, type` and `mission_id, type`) |
 
 ## 6. State machines
 
@@ -252,19 +255,20 @@ The provider's permission mode governs commands run by a CLI agent. Triad's prot
 
 Channels are defined once in `packages/contracts/src/ipc.ts` with request and response schemas.
 
-| Area        | Channels                                                                                                                                                                        |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Projects    | `project.open`, `project.list`, `project.deleteData`                                                                                                                            |
-| Providers   | `providers.probe`, `providers.test`                                                                                                                                             |
-| API keys    | `secrets.status`, `secrets.set`, `secrets.clear`                                                                                                                                |
-| Missions    | `mission.create`, `mission.list`, `mission.plan`, `mission.approvePlan`, `mission.start`, `mission.pause`, `mission.cancel`, `mission.get`, `mission.metrics`, `mission.export` |
-| Tasks       | `task.retry`, `task.cancel`                                                                                                                                                     |
-| Governance  | `approval.resolve`, `decision.record`, `context.list`                                                                                                                           |
-| Integration | `integration.preview`, `integration.approve`                                                                                                                                    |
-| Events      | `events.subscribe`, `events.unsubscribe`                                                                                                                                        |
-| System      | `config.get`, `config.update`, `system.backup`, `system.pruneLogs`                                                                                                              |
+| Area        | Channels                                                                                                                                                                                               |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Accounts    | `accounts.start`, `accounts.status`, `accounts.list`, `accounts.setEnabled`, `accounts.remove`, `accounts.openBrowser`, `accounts.code`, `accounts.cancel`, `accounts.install`, `accounts.installHelp` |
+| Projects    | `project.open`, `project.initialize`, `project.list`, `project.deleteData`                                                                                                                             |
+| Providers   | `providers.status`, `providers.probe`, `providers.test`                                                                                                                                                |
+| API keys    | `secrets.status`, `secrets.set`, `secrets.clear`                                                                                                                                                       |
+| Missions    | `mission.create`, `mission.list`, `mission.plan`, `mission.approvePlan`, `mission.start`, `mission.pause`, `mission.cancel`, `mission.get`, `mission.metrics`, `mission.export`                        |
+| Tasks       | `task.retry`, `task.cancel`                                                                                                                                                                            |
+| Governance  | `approval.resolve`, `decision.record`, `context.list`                                                                                                                                                  |
+| Integration | `integration.preview`, `integration.approve`                                                                                                                                                           |
+| Events      | `events.subscribe`, `events.unsubscribe`                                                                                                                                                               |
+| System      | `config.get`, `config.update`, `system.backup`, `system.pruneLogs`                                                                                                                                     |
 
-`secrets.set` accepts keys only for configured API providers, and no channel returns a key. Errors have the form `{ code, message, retryable, details? }`. Event sequences are monotonic per mission; the renderer deduplicates by event id and keeps the latest 500.
+`secrets.set` accepts keys only for configured API providers, and no channel returns a key. All 43 channels are allowlisted identically in the preload bridge, IPC schema contract, and router. Errors have the form `{ code, message, retryable, details? }`. Event sequences are monotonic per mission; the renderer deduplicates by event id and keeps the latest 500.
 
 ## 11. Desktop application
 
@@ -308,7 +312,7 @@ CI (`.github/workflows/ci.yml`) runs install, build, lint, format check, typeche
 
 **ADR-001 Platform.** Windows 11 is the verified platform. Electron with Vite, packaged by electron-builder.
 
-**ADR-002 Approvals.** Plan execution and every merge to the target branch require explicit approval. Pushing is disabled. Dangerous command classes require approval.
+**ADR-002 Approvals.** Plan execution and every merge to the target branch require explicit approval. Pushing is disabled. Command safety inside CLI sessions is delegated to each provider CLI's permission mode.
 
 **ADR-003 No shell.** `shell: true` is never used. Windows `.cmd` shims run through `process.execPath`.
 
@@ -322,7 +326,7 @@ CI (`.github/workflows/ci.yml`) runs install, build, lint, format check, typeche
 
 ## 15. Status
 
-Checked on Windows 11 with Node 24.15.0, npm 11.12.1, Git 2.45.1, and Electron 43.8.12. All automated suites, lint, format, and type checks pass. `npm audit --omit=dev` reports no known vulnerabilities, and all production dependencies are MIT or ISC licensed.
+Checked on Windows 11 with Node 24.23.0, npm 11.21.3, Git 2.56.1, and Electron 43.9.2. All automated suites, lint, format, and type checks pass. `npm audit --omit=dev` reports no known vulnerabilities, and all production dependencies are MIT or ISC licensed.
 
 **Live provider results (24 November 2026):**
 
@@ -333,7 +337,7 @@ Checked on Windows 11 with Node 24.15.0, npm 11.12.1, Git 2.45.1, and Electron 4
 | Claude Code           | Not installed on the test machine.                                                                                                                                                                                                                                                          |
 | Hosted and local APIs | Verified against local servers implementing the OpenAI-compatible and Anthropic protocols. Not yet run against a hosted API or a real local model server.                                                                                                                                   |
 
-**Hosted CI:** both Windows and Ubuntu CI jobs passed on 12 December 2026 at commit `4794dfed`. This covers automated tests, audits, and static checks, not live provider or desktop platform verification.
+**Hosted CI:** both Windows and Ubuntu CI jobs passed on 12 December 2026 at commit `4794dfed` (and subsequent documentation updates at `b4a79f6`; local audit fixes applied on top of `779e250`). This covers automated tests, audits, and static checks, not live provider or desktop platform verification.
 
 **Open items:** live checks of hosted APIs and Ollama or LM Studio, Claude Code, code signing, clean-machine installation, an accessibility audit, and macOS and Linux verification.
 

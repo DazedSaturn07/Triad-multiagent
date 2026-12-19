@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import {
+  redactPayloadSecrets,
   sanitizeStreamText,
-  sanitizeUnknownPayload,
   type ExportLocation,
   type MissionDetail,
   type MissionMetrics,
@@ -14,7 +14,20 @@ function tableCell(value: string): string {
   return value
     .replaceAll('\\', '\\\\')
     .replaceAll('|', '\\|')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
     .replace(/[\r\n]+/g, ' ');
+}
+
+function escapeMd(value: string): string {
+  return value
+    .replace(/[\r\n]+/g, ' ')
+    .replaceAll('\\', '\\\\')
+    .replaceAll('`', '\\`')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('[', '\\[')
+    .replaceAll(']', '\\]');
 }
 
 export function exportMissionReport(params: {
@@ -37,7 +50,7 @@ export function exportMissionReport(params: {
 
   let content: string;
   if (format === 'json') {
-    const scrubbed = sanitizeUnknownPayload({
+    const scrubbed = redactPayloadSecrets({
       exportedAt: new Date().toISOString(),
       project,
       ...detail,
@@ -46,10 +59,10 @@ export function exportMissionReport(params: {
     content = JSON.stringify(scrubbed, null, 2);
   } else {
     const lines: string[] = [
-      `# Triad Mission Report: ${detail.mission.id}`,
+      `# Triad Mission Report: ${escapeMd(detail.mission.id)}`,
       '',
-      `- **Project:** ${project.name} (\`${project.defaultBranch}\`)`,
-      `- **Status:** ${detail.mission.status}`,
+      `- **Project:** ${escapeMd(project.name)} (\`${escapeMd(project.defaultBranch)}\`)`,
+      `- **Status:** ${escapeMd(detail.mission.status)}`,
       `- **Approved Plan Revision:** ${detail.mission.approvedPlanRevision}`,
       `- **Created:** ${detail.mission.createdAt}`,
       `- **Updated:** ${detail.mission.updatedAt}`,
@@ -72,7 +85,7 @@ export function exportMissionReport(params: {
       ...(detail.decisions.length > 0
         ? detail.decisions.map(
             (d) =>
-              `- **${d.key} (v${d.revision})**: ${d.question} → **${d.choice}** — ${d.rationale} _(by ${d.approver})_`,
+              `- **${escapeMd(d.key)} (v${d.revision})**: ${escapeMd(d.question)} → **${escapeMd(d.choice)}** — ${escapeMd(d.rationale)} _(by ${escapeMd(d.approver)})_`,
           )
         : ['_No architecture decisions recorded._']),
       '',
@@ -81,7 +94,7 @@ export function exportMissionReport(params: {
       ...(detail.approvals.length > 0
         ? detail.approvals.map(
             (a) =>
-              `- \`${a.action}\` (${a.status}) ${a.taskId ? `for ${a.taskId}` : ''} — resolved by ${a.actor ?? 'pending'}`,
+              `- \`${escapeMd(a.action)}\` (${escapeMd(a.status)}) ${a.taskId ? `for ${escapeMd(a.taskId)}` : ''} — resolved by ${escapeMd(a.actor ?? 'pending')}`,
           )
         : ['_No approvals recorded._']),
       '',
@@ -90,7 +103,7 @@ export function exportMissionReport(params: {
       ...(detail.mergeAttempts.length > 0
         ? detail.mergeAttempts.map(
             (m) =>
-              `- Task \`${m.taskId}\`: **${m.status}** (before: \`${m.integrationShaBefore.slice(0, 8)}\`, after: \`${m.integrationShaAfter ? m.integrationShaAfter.slice(0, 8) : '-'}\`, conflicts: ${m.conflictFiles.join(', ') || 'none'})`,
+              `- Task \`${escapeMd(m.taskId)}\`: **${escapeMd(m.status)}** (before: \`${m.integrationShaBefore.slice(0, 8)}\`, after: \`${m.integrationShaAfter ? m.integrationShaAfter.slice(0, 8) : '-'}\`, conflicts: ${m.conflictFiles.map(escapeMd).join(', ') || 'none'})`,
           )
         : ['_No merge attempts recorded._']),
       '',
@@ -103,7 +116,7 @@ export function exportMissionReport(params: {
       ...(detail.contextRecords.length > 0
         ? detail.contextRecords.map(
             (c) =>
-              `- [${c.kind} | ${c.verificationStatus} | rev ${c.revision}] **${c.title}** (\`${c.sha256.slice(0, 12)}\`)`,
+              `- [${escapeMd(c.kind)} | ${escapeMd(c.verificationStatus)} | rev ${c.revision}] **${escapeMd(c.title)}** (\`${c.sha256.slice(0, 12)}\`)`,
           )
         : ['_No context records._']),
       '',

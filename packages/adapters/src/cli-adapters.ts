@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import {
+  createStreamingLineSanitizer,
   sanitizeStreamText,
   type AgentEvent,
   type CapabilityReport,
@@ -17,6 +19,7 @@ import {
   type ParsedProviderLine,
 } from './parsers.js';
 import {
+  buildChildEnv,
   resolveExecutable,
   runProbeCommand,
   terminateProcessTree,
@@ -37,6 +40,17 @@ export interface CliAdapterOptions {
   readonly model?: string;
 }
 
+const VENDOR_PASSTHROUGH_ENV: Record<CliAdapterKind, readonly string[]> = {
+  codex: ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL'],
+  claude: ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL'],
+  gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+  antigravity: [],
+};
+
+const SAFE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+const MAX_LINE_BUFFER_CHARS = 256 * 1024;
+const MAX_EMITTED_LOG_EVENTS = 2_000;
+
 export function cliProfileEnvironment(
   adapter: CliAdapterKind,
   options: Pick<CliAdapterOptions, 'codexHome' | 'claudeHome' | 'antigravityHome'>,
@@ -44,14 +58,20 @@ export function cliProfileEnvironment(
   if (adapter === 'antigravity') {
     const home = options.antigravityHome;
     return {
-      GEMINI_API_KEY: '',
-      GOOGLE_API_KEY: '',
-      AGY_ADC_AUTH: '',
+      GEMINI_API_KEY: undefined,
+      GOOGLE_API_KEY: undefined,
+      AGY_ADC_AUTH: undefined,
       ...(home
         ? {
             HOME: home,
             USERPROFILE: home,
-            AGY_ACCOUNT: '',
+            ...(process.platform !== 'win32'
+              ? {
+                  XDG_CONFIG_HOME: join(home, '.config'),
+                  XDG_DATA_HOME: join(home, '.local', 'share'),
+                }
+              : {}),
+            AGY_ACCOUNT: undefined,
             // The OS credential store is shared by all agy processes for this OS user.
             AGY_CLI_FORCE_FILE_TOKEN_STORAGE: 'true',
             AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
@@ -60,13 +80,17 @@ export function cliProfileEnvironment(
     };
   }
   if (adapter === 'codex' && options.codexHome) {
-    return { CODEX_HOME: options.codexHome, OPENAI_API_KEY: '', CODEX_API_KEY: '' };
+    return {
+      CODEX_HOME: options.codexHome,
+      OPENAI_API_KEY: undefined,
+      CODEX_API_KEY: undefined,
+    };
   }
   if (adapter === 'claude' && options.claudeHome) {
     return {
       CLAUDE_CONFIG_DIR: options.claudeHome,
-      ANTHROPIC_API_KEY: '',
-      ANTHROPIC_AUTH_TOKEN: '',
+      ANTHROPIC_API_KEY: undefined,
+      ANTHROPIC_AUTH_TOKEN: undefined,
     };
   }
   return {};
@@ -117,7 +141,11 @@ abstract class BaseCliAdapter implements AgentAdapter {
     this.env = cliProfileEnvironment(spec.id, options);
     this.spec = spec;
     this.binary = options.binary?.trim() || spec.defaultBinary;
-    this.model = options.model?.trim() || null;
+    const rawModel = options.model?.trim() || null;
+    if (rawModel && rawModel.startsWith('-')) {
+      throw new Error(`Invalid CLI model for "${this.id}": must not start with "-".`);
+    }
+    this.model = rawModel;
   }
 
   async probe(): Promise<CapabilityReport> {
@@ -293,6 +321,14 @@ abstract class BaseCliAdapter implements AgentAdapter {
     emit: (event: AgentEvent) => void,
     sessionId?: string,
   ): AgentRunHandle {
+    if (sessionId !== undefined && !SAFE_SESSION_ID.test(sessionId)) {
+      throw new Error('Invalid provider session identifier.');
+    }
+    const previous = this.active.get(request.runId);
+    if (previous) {
+      void previous.cancel().catch(() => undefined);
+    }
+
     const startedAt = Date.now();
     const { args, stdinPayload } = this.spec.buildStartArgs(request, this.model, sessionId);
     const maxLogBytes = request.maxLogBytes ?? 5_000_000;
@@ -300,6 +336,7 @@ abstract class BaseCliAdapter implements AgentAdapter {
 
     let seq = 0;
     let totalBytes = 0;
+    let emittedLogEvents = 0;
     let logTruncatedNotified = false;
     let cancelled = false;
     let timedOut = false;
@@ -307,20 +344,37 @@ abstract class BaseCliAdapter implements AgentAdapter {
     const outputTexts: string[] = [];
     let terminalResponse: string | undefined;
     let terminalError: string | undefined;
-    const stderrLines: string[] = [];
+    const headStderrLines: string[] = [];
+    const tailStderrLines: string[] = [];
+    const sanitizeStderrLine = createStreamingLineSanitizer(4096);
+    const sanitizeStdoutLine = createStreamingLineSanitizer(8192);
+
+    const recordStderrLine = (line: string) => {
+      if (headStderrLines.length < 20) {
+        headStderrLines.push(line);
+      } else {
+        tailStderrLines.push(line);
+        if (tailStderrLines.length > 80) tailStderrLines.shift();
+      }
+    };
+    const allStderrLines = () => [...headStderrLines, ...tailStderrLines];
+
+    const childEnv = buildChildEnv(
+      {
+        NO_COLOR: '1',
+        FORCE_COLOR: '0',
+        ...(request.envOverrides ?? {}),
+        ...target.env,
+      },
+      VENDOR_PASSTHROUGH_ENV[this.spec.id],
+    );
 
     const child = spawn(target.command, [...target.prefixArgs, ...args], {
       cwd: request.task.worktreePath,
       shell: false,
       windowsHide: true,
       detached: process.platform !== 'win32',
-      env: {
-        ...process.env,
-        NO_COLOR: '1',
-        FORCE_COLOR: '0',
-        ...(request.envOverrides ?? {}),
-        ...target.env,
-      },
+      env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -332,12 +386,44 @@ abstract class BaseCliAdapter implements AgentAdapter {
       emit(this.makeEvent(request, seq++, type, payload, providerEventId));
     };
 
-    emitNext('started', {
-      provider: this.id,
-      pid: child.pid ?? null,
-      resumed: Boolean(sessionId),
-      worktreePath: request.task.worktreePath,
-    });
+    const emitLogEvent = (
+      type: AgentEvent['type'],
+      payload: Record<string, unknown>,
+      providerEventId: string | null = null,
+    ) => {
+      if (totalBytes > maxLogBytes || emittedLogEvents >= MAX_EMITTED_LOG_EVENTS) {
+        if (!logTruncatedNotified) {
+          logTruncatedNotified = true;
+          emitNext('progress', {
+            warning: 'Output log budget reached; additional log events suppressed.',
+          });
+        }
+        return;
+      }
+      emittedLogEvents += 1;
+      emitNext(type, payload, providerEventId);
+    };
+
+    const cancelRun = async (): Promise<void> => {
+      if (cancelled) return;
+      cancelled = true;
+      await terminateProcessTree(child);
+    };
+
+    this.active.set(request.runId, { child, cancel: cancelRun });
+
+    try {
+      emitNext('started', {
+        provider: this.id,
+        pid: child.pid ?? null,
+        resumed: Boolean(sessionId),
+        worktreePath: request.task.worktreePath,
+      });
+    } catch (err) {
+      this.active.delete(request.runId);
+      void terminateProcessTree(child).catch(() => undefined);
+      throw err;
+    }
 
     // An authentication or startup failure can close the pipe before the prompt is written.
     child.stdin?.on('error', () => undefined);
@@ -347,14 +433,6 @@ abstract class BaseCliAdapter implements AgentAdapter {
     } else if (child.stdin) {
       child.stdin.end();
     }
-
-    const cancelRun = async (): Promise<void> => {
-      if (cancelled) return;
-      cancelled = true;
-      await terminateProcessTree(child);
-    };
-
-    this.active.set(request.runId, { child, cancel: cancelRun });
 
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
@@ -373,29 +451,23 @@ abstract class BaseCliAdapter implements AgentAdapter {
       if (parsed.sessionId) {
         observedSessionId = parsed.sessionId;
       }
+      if (parsed.clearTerminalError) terminalError = undefined;
       if (parsed.finalResponse) terminalResponse = parsed.finalResponse;
       if (parsed.terminalError) terminalError = parsed.terminalError;
       if (parsed.text) {
-        outputTexts.push(parsed.text);
+        const cleanText = sanitizeStdoutLine(parsed.text);
+        outputTexts.push(cleanText);
         if (outputTexts.length > 200) {
           outputTexts.shift();
         }
       }
-      emitNext(parsed.type, parsed.payload, parsed.providerEventId ?? null);
+      emitLogEvent(parsed.type, parsed.payload, parsed.providerEventId ?? null);
     };
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
       totalBytes += Buffer.byteLength(chunk);
-      if (totalBytes > maxLogBytes) {
-        if (!logTruncatedNotified) {
-          logTruncatedNotified = true;
-          emitNext('progress', {
-            warning: 'Output log byte budget reached; additional output suppressed.',
-          });
-        }
-        return;
-      }
+      // Keep scanning bounded stdout lines even after hitting maxLogBytes so terminal results/errors aren't lost.
       stdoutBuffer += chunk;
       let idx = stdoutBuffer.indexOf('\n');
       while (idx !== -1) {
@@ -404,23 +476,28 @@ abstract class BaseCliAdapter implements AgentAdapter {
         processStdoutLine(line);
         idx = stdoutBuffer.indexOf('\n');
       }
+      if (stdoutBuffer.length > MAX_LINE_BUFFER_CHARS) {
+        stdoutBuffer = stdoutBuffer.slice(-MAX_LINE_BUFFER_CHARS);
+      }
     });
 
     let stderrBuffer = '';
-    child.stderr.on('data', (chunk: Buffer) => {
-      totalBytes += chunk.length;
-      if (totalBytes > maxLogBytes) return;
-      stderrBuffer += chunk.toString('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      totalBytes += Buffer.byteLength(chunk);
+      stderrBuffer += chunk;
       let idx = stderrBuffer.indexOf('\n');
       while (idx !== -1) {
-        const line = sanitizeStreamText(stderrBuffer.slice(0, idx).replace(/\r$/, ''), 4096);
+        const line = sanitizeStderrLine(stderrBuffer.slice(0, idx).replace(/\r$/, ''));
         stderrBuffer = stderrBuffer.slice(idx + 1);
         if (line.trim()) {
-          stderrLines.push(line);
-          if (stderrLines.length > 100) stderrLines.shift();
-          emitNext('output', { stream: 'stderr', text: line });
+          recordStderrLine(line);
+          emitLogEvent('output', { stream: 'stderr', text: line });
         }
         idx = stderrBuffer.indexOf('\n');
+      }
+      if (stderrBuffer.length > MAX_LINE_BUFFER_CHARS) {
+        stderrBuffer = stderrBuffer.slice(-MAX_LINE_BUFFER_CHARS);
       }
     });
 
@@ -437,26 +514,27 @@ abstract class BaseCliAdapter implements AgentAdapter {
           processStdoutLine(stdoutBuffer);
         }
         if (stderrBuffer.trim()) {
-          const clean = sanitizeStreamText(stderrBuffer.trim(), 4096);
-          stderrLines.push(clean);
-          emitNext('output', { stream: 'stderr', text: clean });
+          const clean = sanitizeStderrLine(stderrBuffer.trim());
+          recordStderrLine(clean);
+          emitLogEvent('output', { stream: 'stderr', text: clean });
         }
         if (spawnErr) {
-          stderrLines.push(sanitizeStreamText(spawnErr.message, 1024));
+          recordStderrLine(sanitizeStreamText(spawnErr.message, 1024));
         }
 
         const durationMs = Date.now() - startedAt;
-        if (terminalError) stderrLines.push(terminalError);
+        if (terminalError) recordStderrLine(terminalError);
         if (
           this.spec.requiresFinalResponse &&
           !terminalResponse &&
           !terminalError &&
           exitCode === 0
         ) {
-          stderrLines.push('The CLI exited without a final result.');
+          recordStderrLine('The CLI exited without a final result.');
         }
         const finalText = terminalResponse ?? outputTexts.join('\n').trim();
-        const stderrSummary = stderrLines.slice(-10).join('\n');
+        const combinedStderr = allStderrLines();
+        const stderrSummary = combinedStderr.slice(-10).join('\n');
 
         if (cancelled) {
           emitNext('cancelled', { exitCode, durationMs });
@@ -512,7 +590,7 @@ abstract class BaseCliAdapter implements AgentAdapter {
           return;
         }
 
-        const allStderr = stderrLines.join('\n');
+        const allStderr = combinedStderr.join('\n');
         const errorClass = classifyProviderFailure({
           exitCode,
           stderr: allStderr,
@@ -618,7 +696,22 @@ export class CodexAdapter extends BaseCliAdapter {
           const modelArgs = model ? ['-m', model] : [];
           if (sessionId) {
             return {
-              args: [...authArgs, 'exec', 'resume', '--json', ...modelArgs, sessionId, '-'],
+              args: [
+                ...authArgs,
+                'exec',
+                '--color',
+                'never',
+                '--skip-git-repo-check',
+                '-C',
+                request.task.worktreePath,
+                '-s',
+                request.readOnly ? 'read-only' : 'workspace-write',
+                'resume',
+                '--json',
+                ...modelArgs,
+                sessionId,
+                '-',
+              ],
               stdinPayload: request.prompt,
             };
           }

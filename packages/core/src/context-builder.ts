@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import {
   isProtectedPath,
+  normalizeWorkerPath,
+  redactSecrets,
   type DecisionRecord,
   type PlanRecord,
   type StoredContextRecord,
@@ -45,6 +47,53 @@ const KIND_WEIGHT: Record<string, number> = {
   note: 30,
 };
 
+function realpathNative(p: string): string {
+  return typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
+}
+
+/** Ensures a hinted file path has no symlink segments and stays canonically inside `realRoot`. */
+function resolveSafeHintFile(
+  realRoot: string,
+  rawHint: string,
+): { rel: string; full: string } | null {
+  const norm = normalizeWorkerPath(rawHint);
+  if (!norm) return null;
+  const parts = norm.split('/');
+  let current = realRoot;
+  for (let i = 0; i < parts.length; i += 1) {
+    current = join(current, parts[i] ?? '');
+    let st;
+    try {
+      st = lstatSync(current);
+    } catch {
+      return null;
+    }
+    if (st.isSymbolicLink()) return null;
+    if (i < parts.length - 1 && !st.isDirectory()) return null;
+    if (i === parts.length - 1 && !st.isFile()) return null;
+  }
+  let realCandidate: string;
+  try {
+    realCandidate = realpathNative(current);
+  } catch {
+    return null;
+  }
+  const rel = relative(realRoot, realCandidate);
+  if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) {
+    return null;
+  }
+  const canonRel = rel.split(sep).join('/');
+  if (isProtectedPath(canonRel) || !normalizeWorkerPath(canonRel)) {
+    return null;
+  }
+  return { rel: canonRel, full: realCandidate };
+}
+
+function escapeFence(text: string): string {
+  // Neutralize triple-backtick fences so excerpts/records cannot break out of their block.
+  return text.replace(/`{3,}/g, (match) => match.replaceAll('`', '\\`'));
+}
+
 function scoreRecord(rec: StoredContextRecord, task: TaskRecord): number {
   let score = KIND_WEIGHT[rec.kind] ?? 20;
   if (rec.verificationStatus === 'verified') score += 50;
@@ -75,10 +124,7 @@ export function buildContextPacket(params: {
   maxChars: number;
 }): ContextPacket {
   const { repo, projectId, repoRootPath, missionId, plan, task, decisions, maxChars } = params;
-
-  // Reserve 20% of the budget for task-specific file excerpts.
-  const excerptBudget = Math.floor(maxChars * 0.2);
-  const recordBudget = Math.max(1000, maxChars - excerptBudget);
+  const safeMaxChars = Math.max(0, maxChars);
 
   // Latest verified decision watermark (key -> max revision)
   const decisionWatermark: Record<string, number> = {};
@@ -86,10 +132,47 @@ export function buildContextPacket(params: {
     decisionWatermark[d.key] = Math.max(decisionWatermark[d.key] ?? 0, d.revision);
   }
 
-  // Gather mission context records + FTS5 matches, dedupe by sha256
+  const headerSection = [
+    `# Triad Scoped Context Packet`,
+    `- Mission: ${missionId} (Approved Plan Revision: ${plan.revision})`,
+    `- Task: ${task.id} — ${task.title}`,
+    `- Objective: ${task.objective}`,
+    `- Acceptance Criteria:\n${task.acceptanceCriteria.map((c) => `  - ${c}`).join('\n')}`,
+    `- Dependencies: ${task.dependencies.length > 0 ? task.dependencies.join(', ') : 'none'}`,
+    `- Protected Paths Policy: NEVER read or edit .env, SSH keys, credential caches, or files outside your assigned worktree.`,
+  ].join('\n');
+
+  let remainingBudget = Math.max(0, safeMaxChars - headerSection.length - 8);
+
+  const decisionLines: string[] = [];
+  if (decisions.length > 0 && remainingBudget > 80) {
+    const decisionCap = Math.floor(remainingBudget * 0.35);
+    let dUsed = 0;
+    for (const d of decisions) {
+      const line = `- [${d.key}@v${d.revision}] ${redactSecrets(d.question)} -> ${redactSecrets(d.choice)} (${redactSecrets(d.rationale)})`;
+      if (dUsed + line.length + 1 > decisionCap && decisionLines.length > 0) break;
+      if (dUsed + line.length + 1 > remainingBudget) break;
+      decisionLines.push(line);
+      dUsed += line.length + 1;
+    }
+    if (decisionLines.length > 0) {
+      remainingBudget = Math.max(
+        0,
+        remainingBudget - (`## Authoritative Decisions (L1)\n`.length + dUsed + 2),
+      );
+    }
+  }
+
+  // Reserve 20% of the remaining budget for task-specific file excerpts.
+  const excerptBudget = Math.floor(remainingBudget * 0.2);
+  const recordBudget = Math.max(0, remainingBudget - excerptBudget);
+
+  // Gather mission context records + verified cross-mission FTS5 matches, dedupe by sha256.
   const missionRecords = repo.listContextRecords(missionId, undefined, false);
   const ftsQuery = `${task.title} ${task.objective} ${task.fileOwnershipHints.join(' ')}`;
-  const ftsMatches = repo.searchContextRecords(projectId, ftsQuery, 15);
+  const ftsMatches = repo
+    .searchContextRecords(projectId, ftsQuery, 15)
+    .filter((rec) => rec.missionId === missionId || rec.verificationStatus === 'verified');
 
   const deduped = new Map<string, StoredContextRecord>();
   for (const rec of [...missionRecords, ...ftsMatches]) {
@@ -108,61 +191,62 @@ export function buildContextPacket(params: {
   let usedChars = 0;
 
   for (const rec of ranked) {
-    const entrySize = rec.title.length + rec.bodyOrPath.length + 80;
+    const safeTitle = escapeFence(redactSecrets(rec.title));
+    const safeBody = escapeFence(redactSecrets(rec.bodyOrPath));
+    const entrySize = safeTitle.length + safeBody.length + rec.id.length + 80;
     if (usedChars + entrySize <= recordBudget) {
       included.push({
         id: rec.id,
         kind: rec.kind,
-        title: rec.title,
+        title: safeTitle,
         revision: rec.revision,
         verificationStatus: rec.verificationStatus,
         sourceCommit: rec.sourceCommit ?? null,
-        content: rec.bodyOrPath,
+        content: safeBody,
       });
       usedChars += entrySize;
-    } else {
-      omittedRefs.push({ id: rec.id, title: rec.title, kind: rec.kind });
+    } else if (omittedRefs.length < 30) {
+      omittedRefs.push({ id: rec.id, title: safeTitle.slice(0, 120), kind: rec.kind });
     }
   }
 
   // Gather bounded safe file excerpts from ownership hints
   const fileExcerpts: Array<{ path: string; excerpt: string }> = [];
   let excerptUsed = 0;
-  for (const hint of task.fileOwnershipHints) {
-    if (isProtectedPath(hint)) continue;
-    const candidate = resolve(repoRootPath, hint);
-    if (!candidate.toLowerCase().startsWith(resolve(repoRootPath).toLowerCase())) continue;
-    if (!existsSync(candidate)) continue;
+  let realRoot: string | null = null;
+  if (existsSync(repoRootPath)) {
     try {
-      const st = statSync(candidate);
-      if (!st.isFile() || st.size > 200_000) continue;
-      const remaining = excerptBudget - excerptUsed;
-      if (remaining <= 120) break;
-      const raw = readFileSync(candidate, 'utf8');
-      const slice = raw.length > remaining ? `${raw.slice(0, remaining)}\n// ...[truncated]` : raw;
-      fileExcerpts.push({ path: hint, excerpt: slice });
-      excerptUsed += slice.length;
+      realRoot = realpathNative(repoRootPath);
     } catch {
-      // Skip unreadable files
+      realRoot = null;
+    }
+  }
+  if (realRoot) {
+    for (const hint of task.fileOwnershipHints) {
+      const resolvedHint = resolveSafeHintFile(realRoot, hint);
+      if (!resolvedHint) continue;
+      try {
+        const st = statSync(resolvedHint.full);
+        if (!st.isFile() || st.size > 200_000) continue;
+        const remaining = excerptBudget - excerptUsed - resolvedHint.rel.length - 32;
+        if (remaining <= 120) break;
+        const buf = readFileSync(resolvedHint.full);
+        if (buf.includes(0)) continue;
+        const raw = escapeFence(redactSecrets(buf.toString('utf8')));
+        const slice =
+          raw.length > remaining ? `${raw.slice(0, remaining)}\n// ...[truncated]` : raw;
+        fileExcerpts.push({ path: resolvedHint.rel, excerpt: slice });
+        excerptUsed += slice.length + resolvedHint.rel.length + 32;
+      } catch {
+        // Skip unreadable files
+      }
     }
   }
 
-  const sections: string[] = [
-    `# Triad Scoped Context Packet`,
-    `- Mission: ${missionId} (Approved Plan Revision: ${plan.revision})`,
-    `- Task: ${task.id} — ${task.title}`,
-    `- Objective: ${task.objective}`,
-    `- Acceptance Criteria:\n${task.acceptanceCriteria.map((c) => `  - ${c}`).join('\n')}`,
-    `- Dependencies: ${task.dependencies.length > 0 ? task.dependencies.join(', ') : 'none'}`,
-    `- Protected Paths Policy: NEVER read or edit .env, SSH keys, credential caches, or files outside your assigned worktree.`,
-  ];
+  const sections: string[] = [headerSection];
 
-  if (decisions.length > 0) {
-    sections.push(
-      `## Authoritative Decisions (L1)\n${decisions
-        .map((d) => `- [${d.key}@v${d.revision}] ${d.question} -> ${d.choice} (${d.rationale})`)
-        .join('\n')}`,
-    );
+  if (decisionLines.length > 0) {
+    sections.push(`## Authoritative Decisions (L1)\n${decisionLines.join('\n')}`);
   }
 
   if (included.length > 0) {
@@ -184,15 +268,25 @@ export function buildContextPacket(params: {
     );
   }
 
+  let renderedText = sections.join('\n\n');
   if (omittedRefs.length > 0) {
-    sections.push(
-      `## Omitted Low-Priority Context References\n${omittedRefs
-        .map((r) => `- [${r.id}] (${r.kind}) ${r.title}`)
-        .join('\n')}`,
-    );
+    const omittedHeader = `\n\n## Omitted Low-Priority Context References\n`;
+    const omittedLines: string[] = [];
+    let omittedUsed = omittedHeader.length;
+    for (const r of omittedRefs) {
+      const line = `- [${r.id}] (${r.kind}) ${r.title}`;
+      if (renderedText.length + omittedUsed + line.length + 1 > safeMaxChars) break;
+      omittedLines.push(line);
+      omittedUsed += line.length + 1;
+    }
+    if (omittedLines.length > 0) {
+      renderedText += `${omittedHeader}${omittedLines.join('\n')}`;
+    }
+  }
+  if (renderedText.length > safeMaxChars) {
+    renderedText = renderedText.slice(0, safeMaxChars);
   }
 
-  const renderedText = sections.join('\n\n');
   const packetHash = createHash('sha256').update(renderedText).digest('hex');
 
   return {
@@ -203,7 +297,7 @@ export function buildContextPacket(params: {
     decisionWatermark,
     createdAt: new Date().toISOString(),
     charCount: renderedText.length,
-    maxChars,
+    maxChars: safeMaxChars,
     included,
     fileExcerpts,
     omittedRefs,

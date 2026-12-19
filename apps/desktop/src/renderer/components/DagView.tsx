@@ -145,6 +145,11 @@ export function DagView({ nodes, onSelectNode }: DagViewProps) {
               onClick={() => onSelectNode?.(node.id)}
               className={onSelectNode ? 'cursor-pointer' : undefined}
               role={onSelectNode ? 'button' : undefined}
+              aria-label={
+                onSelectNode
+                  ? `${node.id}: ${node.title}${node.status ? ` (${node.status.replace(/_/g, ' ')})` : ''}`
+                  : undefined
+              }
               tabIndex={onSelectNode ? 0 : undefined}
               onKeyDown={(e) => {
                 if ((e.key === 'Enter' || e.key === ' ') && onSelectNode) {
@@ -170,7 +175,10 @@ export function DagView({ nodes, onSelectNode }: DagViewProps) {
                 fontSize={11}
                 fontFamily="var(--font-mono)"
               >
-                {node.id} · {node.provider ?? 'auto'}
+                {(() => {
+                  const meta = `${node.id} · ${node.provider ?? 'auto'}`;
+                  return meta.length > 26 ? `${meta.slice(0, 25)}…` : meta;
+                })()}
               </text>
               <text
                 x={12}

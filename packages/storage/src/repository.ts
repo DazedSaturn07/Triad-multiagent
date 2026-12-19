@@ -124,8 +124,12 @@ export class SqliteTriadRepository implements TriadRepository {
   }
 
   deleteProjectData(projectId: string): boolean {
-    const res = this.conn.run('DELETE FROM projects WHERE id = ?', projectId);
-    return res.changes > 0;
+    return this.conn.transaction(() => {
+      // SQLite ON DELETE CASCADE does not fire AFTER DELETE triggers on context_records.
+      this.conn.run('DELETE FROM context_records_fts WHERE project_id = ?', projectId);
+      const res = this.conn.run('DELETE FROM projects WHERE id = ?', projectId);
+      return res.changes > 0;
+    });
   }
 
   // ── Missions ──────────────────────────────────────────────────────────────
@@ -301,6 +305,10 @@ export class SqliteTriadRepository implements TriadRepository {
     return this.conn.transaction(() => {
       const existing = this.conn.get<Row>('SELECT * FROM plans WHERE id = ?', planId);
       if (!existing) throw new Error(`Plan not found: ${planId}`);
+      const currentStatus = str(existing.status);
+      if (currentStatus === 'approved' && status !== 'approved' && status !== 'superseded') {
+        throw new Error(`Cannot transition approved plan ${planId} to ${status}.`);
+      }
       const nextCritiquesJson =
         critiques !== undefined ? JSON.stringify(critiques) : str(existing.critiques_json);
 
@@ -499,7 +507,20 @@ export class SqliteTriadRepository implements TriadRepository {
     actor: string,
     onePerProvider = false,
   ): TaskRecord[] {
-    const cappedMax = Math.max(1, Math.min(21, maxConcurrent));
+    const safeMax = Number.isFinite(maxConcurrent) ? Math.floor(maxConcurrent) : 1;
+    const cappedMax = Math.max(1, Math.min(21, safeMax));
+    const normalizeHint = (hint: string): string =>
+      hint
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/^(?:\.\/)+/, '')
+        .replace(/\/+$/, '')
+        .toLowerCase();
+    const hintsOverlap = (a: string, b: string): boolean => {
+      if (!a || !b) return false;
+      return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+    };
+
     return this.conn.transaction(() => {
       const all = this.listTasks(missionId);
       const byId = new Map(all.map((t) => [t.id, t]));
@@ -532,10 +553,15 @@ export class SqliteTriadRepository implements TriadRepository {
       let availableSlots = cappedMax - activeTasks.length;
       if (availableSlots <= 0) return [];
 
-      const activeProviders = new Set(activeTasks.map((task) => task.providerPreference));
-      const activeHints = new Set<string>();
+      const activeProviders = new Set(
+        activeTasks.map((task) => task.providerPreference).filter((pref) => pref !== 'auto'),
+      );
+      const activeHints: string[] = [];
       for (const active of activeTasks) {
-        for (const hint of active.fileOwnershipHints) activeHints.add(hint.toLowerCase());
+        for (const hint of active.fileOwnershipHints) {
+          const norm = normalizeHint(hint);
+          if (norm) activeHints.push(norm);
+        }
       }
 
       const candidates = all.filter(
@@ -547,8 +573,17 @@ export class SqliteTriadRepository implements TriadRepository {
       const leased: TaskRecord[] = [];
       for (const candidate of candidates) {
         if (availableSlots <= 0) break;
-        if (onePerProvider && activeProviders.has(candidate.providerPreference)) continue;
-        const collides = candidate.fileOwnershipHints.some((h) => activeHints.has(h.toLowerCase()));
+        if (
+          onePerProvider &&
+          candidate.providerPreference !== 'auto' &&
+          activeProviders.has(candidate.providerPreference)
+        ) {
+          continue;
+        }
+        const candidateHints = candidate.fileOwnershipHints.map(normalizeHint).filter(Boolean);
+        const collides = candidateHints.some((h) =>
+          activeHints.some((active) => hintsOverlap(h, active)),
+        );
         if (collides) continue;
 
         const now = nowIso();
@@ -560,7 +595,10 @@ export class SqliteTriadRepository implements TriadRepository {
         );
         candidate.status = 'leased';
         candidate.updatedAt = now;
-        for (const hint of candidate.fileOwnershipHints) activeHints.add(hint.toLowerCase());
+        if (candidate.providerPreference !== 'auto') {
+          activeProviders.add(candidate.providerPreference);
+        }
+        activeHints.push(...candidateHints);
 
         this.appendEventInternal(missionId, 'task.leased', actor, { taskId: candidate.id });
         leased.push(candidate);
@@ -734,7 +772,8 @@ export class SqliteTriadRepository implements TriadRepository {
   }
 
   listEvents(missionId: string, sinceSequence = 0, limit = 500): EventRecord[] {
-    const safeLimit = Math.max(1, Math.min(2000, limit));
+    const rawLimit = Number.isFinite(limit) ? Math.floor(limit) : 500;
+    const safeLimit = Math.max(1, Math.min(2000, rawLimit));
     return this.conn
       .all<Row>(
         'SELECT * FROM events WHERE mission_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?',
@@ -787,6 +826,15 @@ export class SqliteTriadRepository implements TriadRepository {
       );
 
       if (input.supersedesId) {
+        const previous = this.conn.get<Row>(
+          'SELECT project_id FROM context_records WHERE id = ?',
+          input.supersedesId,
+        );
+        if (!previous || str(previous.project_id) !== input.projectId) {
+          throw new Error(
+            `Context record ${input.supersedesId} does not belong to project ${input.projectId}.`,
+          );
+        }
         this.conn.run(
           'UPDATE context_records SET superseded_by = ?, verification_status = ? WHERE id = ?',
           input.id,
@@ -839,12 +887,14 @@ export class SqliteTriadRepository implements TriadRepository {
 
   searchContextRecords(projectId: string, query: string, limit = 20): StoredContextRecord[] {
     const tokens = query
-      .replace(/[^a-zA-Z0-9_\s-]/g, ' ')
+      .replace(/[^\p{L}\p{N}_\s-]/gu, ' ')
       .split(/\s+/)
       .filter((t) => t.length >= 2)
       .slice(0, 8);
     if (tokens.length === 0) return [];
 
+    const rawLimit = Number.isFinite(limit) ? Math.floor(limit) : 20;
+    const safeLimit = Math.max(1, Math.min(100, rawLimit));
     const ftsQuery = tokens.map((t) => `"${t}"`).join(' OR ');
     return this.conn
       .all<Row>(
@@ -853,12 +903,13 @@ export class SqliteTriadRepository implements TriadRepository {
          JOIN context_records cr ON cr.id = fts.record_id
          WHERE fts.project_id = ?
            AND cr.superseded_by IS NULL
+           AND cr.verification_status != 'rejected'
            AND context_records_fts MATCH ?
          ORDER BY bm25(context_records_fts), cr.revision DESC
          LIMIT ?`,
         projectId,
         ftsQuery,
-        Math.max(1, Math.min(100, limit)),
+        safeLimit,
       )
       .map((r) => mapContextRecord(r));
   }
@@ -1044,30 +1095,21 @@ export class SqliteTriadRepository implements TriadRepository {
   // ── Capabilities ──────────────────────────────────────────────────────────
 
   saveCapability(report: CapabilityReport): void {
-    const existing = this.conn.get<Row>(
-      'SELECT id FROM agent_capabilities WHERE provider = ?',
+    this.conn.run(
+      `INSERT INTO agent_capabilities (id, provider, binary_path, cli_version, feature_json, checked_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(provider) DO UPDATE SET
+         binary_path = excluded.binary_path,
+         cli_version = excluded.cli_version,
+         feature_json = excluded.feature_json,
+         checked_at = excluded.checked_at`,
+      randomUUID(),
       report.provider,
+      report.binaryPath,
+      report.cliVersion,
+      JSON.stringify(report),
+      report.checkedAt,
     );
-    if (existing) {
-      this.conn.run(
-        'UPDATE agent_capabilities SET binary_path = ?, cli_version = ?, feature_json = ?, checked_at = ? WHERE id = ?',
-        report.binaryPath,
-        report.cliVersion,
-        JSON.stringify(report),
-        report.checkedAt,
-        str(existing.id),
-      );
-    } else {
-      this.conn.run(
-        'INSERT INTO agent_capabilities (id, provider, binary_path, cli_version, feature_json, checked_at) VALUES (?, ?, ?, ?, ?, ?)',
-        randomUUID(),
-        report.provider,
-        report.binaryPath,
-        report.cliVersion,
-        JSON.stringify(report),
-        report.checkedAt,
-      );
-    }
   }
 
   listCapabilities(): CapabilityReport[] {

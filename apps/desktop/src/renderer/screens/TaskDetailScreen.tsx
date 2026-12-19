@@ -193,26 +193,27 @@ export function TaskDetailScreen({
           </div>
         </header>
 
-        {review && (task.status === 'integration' || task.status === 'done') && (
-          <Section title="Code review">
-            <Panel className="space-y-2 px-4 py-3 text-sm">
-              <div>
-                Approved by <Mono>{resolveProviderLabel(providers, review.reviewer)}</Mono> at{' '}
-                <Mono>{shortSha(review.commitSha, 12)}</Mono>
-              </div>
-              <p className="text-fg-muted">{review.summary}</p>
-              {review.findings.length > 0 && (
-                <ul className="list-disc space-y-1 pl-4">
-                  {review.findings.map((finding) => (
-                    <li key={finding.id}>
-                      {finding.issue} · {finding.evidence}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </Panel>
-          </Section>
-        )}
+        {review?.verdict === 'approve' &&
+          (task.status === 'integration' || task.status === 'done') && (
+            <Section title="Code review">
+              <Panel className="space-y-2 px-4 py-3 text-sm">
+                <div>
+                  Approved by <Mono>{resolveProviderLabel(providers, review.reviewer)}</Mono> at{' '}
+                  <Mono>{shortSha(review.commitSha, 12)}</Mono>
+                </div>
+                <p className="text-fg-muted">{review.summary}</p>
+                {review.findings.length > 0 && (
+                  <ul className="list-disc space-y-1 pl-4">
+                    {review.findings.map((finding) => (
+                      <li key={finding.id}>
+                        {finding.issue} · {finding.evidence}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Panel>
+            </Section>
+          )}
 
         <Section title="Run attempts" count={attempts.length}>
           {(task.status === 'failed' || task.status === 'blocked') &&

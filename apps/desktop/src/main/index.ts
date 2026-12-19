@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, session, type IpcMainInvokeEvent } from 'electron';
 import {
   IpcSchemas,
+  parseApiBaseUrl,
   sanitizeStreamText,
   TriadConfigSchema,
   type IpcChannel,
@@ -29,8 +30,21 @@ const rendererUrl = devUrl ? `${devUrl}/` : pathToFileURL(rendererPath).href;
 
 let mainWindow: BrowserWindow | null = null;
 let repo: SqliteTriadRepository | null = null;
+let orchestratorInstance: TriadOrchestrator | null = null;
 let router: TypedIpcRouter | null = null;
 let accounts: AccountSignIn | null = null;
+let dialogOpen = false;
+let shuttingDown = false;
+let shutdownComplete = false;
+
+function preserveCorruptConfig(configPath: string): void {
+  try {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    renameSync(configPath, `${configPath}.corrupt-${stamp}`);
+  } catch {
+    // Best-effort backup so the user does not silently lose their previous config.
+  }
+}
 
 function loadPersistedConfig(configPath: string): TriadConfig {
   const defaults = TriadConfigSchema.parse(
@@ -40,8 +54,11 @@ function loadPersistedConfig(configPath: string): TriadConfig {
   try {
     const raw = JSON.parse(readFileSync(configPath, 'utf8')) as unknown;
     const parsed = TriadConfigSchema.safeParse(raw);
-    return parsed.success ? parsed.data : defaults;
+    if (parsed.success) return parsed.data;
+    preserveCorruptConfig(configPath);
+    return defaults;
   } catch {
+    preserveCorruptConfig(configPath);
     return defaults;
   }
 }
@@ -55,7 +72,34 @@ function changedProviderIds(
   return after.filter((p) => previous.get(p.id) !== JSON.stringify(p)).map((p) => p.id);
 }
 
-function createOrchestrator(): { repository: SqliteTriadRepository; ipcRouter: TypedIpcRouter } {
+/** Ids of API providers whose baseUrl origin changed (stored key must not follow silently). */
+function apiOriginChangedIds(
+  before: readonly ProviderConfig[],
+  after: readonly ProviderConfig[],
+): string[] {
+  const prevOrigins = new Map<string, string>();
+  for (const p of before) {
+    if (p.type !== 'api') continue;
+    const parsed = parseApiBaseUrl(p.baseUrl);
+    if (parsed) prevOrigins.set(p.id, `${parsed.protocol}://${parsed.host}`);
+  }
+  const changed: string[] = [];
+  for (const p of after) {
+    if (p.type !== 'api') continue;
+    const prevOrigin = prevOrigins.get(p.id);
+    if (!prevOrigin) continue;
+    const parsed = parseApiBaseUrl(p.baseUrl);
+    const nextOrigin = parsed ? `${parsed.protocol}://${parsed.host}` : '';
+    if (nextOrigin !== prevOrigin) changed.push(p.id);
+  }
+  return changed;
+}
+
+function createOrchestrator(): {
+  repository: SqliteTriadRepository;
+  orchestrator: TriadOrchestrator;
+  ipcRouter: TypedIpcRouter;
+} {
   const dataDir = join(app.getPath('userData'), 'triad-data');
   mkdirSync(dataDir, { recursive: true });
   const dbPath = join(dataDir, 'triad.db');
@@ -81,9 +125,12 @@ function createOrchestrator(): { repository: SqliteTriadRepository; ipcRouter: T
       writeJsonAtomically(configPath, next);
       const changed = changedProviderIds(config.providers, next.providers);
       const removed = config.providers.filter((p) => !next.providers.some((n) => n.id === p.id));
+      const originChanged = apiOriginChangedIds(config.providers, next.providers);
       config = next;
       orchestrator.setAdapters(adapters, changed);
       for (const provider of removed) void secrets.delete(provider.id).catch(() => undefined);
+      for (const providerId of originChanged)
+        void secrets.delete(providerId).catch(() => undefined);
     },
     backupDir,
     preferMockExecution: process.env.TRIAD_EXEC_MODE === 'mock',
@@ -97,7 +144,7 @@ function createOrchestrator(): { repository: SqliteTriadRepository; ipcRouter: T
     // A new key can change a provider's status, so drop its cached probe result.
     onSecretsChanged: (providerId) => orchestrator.setAdapters(buildAdapters(config), [providerId]),
   });
-  return { repository, ipcRouter };
+  return { repository, orchestrator, ipcRouter };
 }
 
 function registerIpcHandlers(ipcRouter: TypedIpcRouter): void {
@@ -127,15 +174,20 @@ function registerIpcHandlers(ipcRouter: TypedIpcRouter): void {
 
   ipcMain.handle('triad:dialog.pickRepo', async (event) => {
     if (!isTrustedSender(event)) return forbidden;
-    if (!mainWindow) return { ok: true, data: null };
-    const result = await dialog.showOpenDialog(mainWindow, {
-      title: 'Choose a Project Folder',
-      properties: ['openDirectory'],
-    });
-    if (result.canceled || result.filePaths.length === 0) {
-      return { ok: true, data: null };
+    if (!mainWindow || dialogOpen) return { ok: true, data: null };
+    dialogOpen = true;
+    try {
+      const result = await dialog.showOpenDialog(mainWindow, {
+        title: 'Choose a Project Folder',
+        properties: ['openDirectory'],
+      });
+      if (result.canceled || result.filePaths.length === 0) {
+        return { ok: true, data: null };
+      }
+      return { ok: true, data: result.filePaths[0] ?? null };
+    } finally {
+      dialogOpen = false;
     }
-    return { ok: true, data: result.filePaths[0] ?? null };
   });
 }
 
@@ -153,12 +205,17 @@ function createWindow(): void {
       preload: preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
       sandbox: true,
       webSecurity: true,
+      allowRunningInsecureContent: false,
+      webviewTag: false,
     },
   });
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-attach-webview', (e) => e.preventDefault());
   mainWindow.webContents.on('will-navigate', (e, url) => {
     if (url !== rendererUrl) e.preventDefault();
   });
@@ -171,29 +228,34 @@ function createWindow(): void {
     mainWindow = null;
   });
 
-  if (devUrl) {
-    void mainWindow.loadURL(rendererUrl);
-  } else {
-    void mainWindow.loadFile(rendererPath);
-  }
+  const loadPromise = devUrl ? mainWindow.loadURL(rendererUrl) : mainWindow.loadFile(rendererPath);
+  void loadPromise.catch((error: unknown) => {
+    const message = sanitizeStreamText(error instanceof Error ? error.message : String(error), 500);
+    dialog.showErrorBox('Triad failed to load', message);
+    app.quit();
+  });
 }
 
 function startDesktop(): void {
+  session.defaultSession.setPermissionRequestHandler((_wc, _perm, callback) => callback(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     const csp = devUrl
-      ? "default-src 'self' http://127.0.0.1:5173 ws://127.0.0.1:5173; script-src 'self' 'unsafe-inline' http://127.0.0.1:5173; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none';"
-      : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none';";
+      ? "default-src 'self' http://127.0.0.1:5173 ws://127.0.0.1:5173; script-src 'self' 'unsafe-inline' http://127.0.0.1:5173; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none';"
+      : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none';";
 
-    callback({
-      responseHeaders: {
-        ...details.responseHeaders,
-        'Content-Security-Policy': [csp],
-      },
-    });
+    const responseHeaders: Record<string, string | string[]> = {};
+    for (const [key, value] of Object.entries(details.responseHeaders ?? {})) {
+      if (key.toLowerCase() === 'content-security-policy') continue;
+      responseHeaders[key] = value;
+    }
+    responseHeaders['Content-Security-Policy'] = [csp];
+    callback({ responseHeaders });
   });
 
   const booted = createOrchestrator();
   repo = booted.repository;
+  orchestratorInstance = booted.orchestrator;
   router = booted.ipcRouter;
   registerIpcHandlers(router);
   createWindow();
@@ -235,8 +297,25 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('will-quit', () => {
-  void accounts?.cancel();
-  router?.cleanupAllSubscriptions();
-  repo?.close();
+app.on('will-quit', (event) => {
+  if (shutdownComplete) return;
+  event.preventDefault();
+  if (shuttingDown) return;
+  shuttingDown = true;
+
+  const deadline = new Promise<void>((resolve) => setTimeout(resolve, 4_000));
+  const cleanup = Promise.allSettled([
+    accounts?.cancel() ?? Promise.resolve(),
+    orchestratorInstance?.shutdown() ?? Promise.resolve(),
+  ]);
+  void Promise.race([cleanup, deadline]).finally(() => {
+    router?.cleanupAllSubscriptions();
+    try {
+      repo?.close();
+    } catch {
+      // Best-effort close on exit
+    }
+    shutdownComplete = true;
+    app.quit();
+  });
 });

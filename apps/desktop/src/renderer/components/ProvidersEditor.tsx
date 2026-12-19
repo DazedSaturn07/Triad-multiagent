@@ -4,7 +4,7 @@ import type { CapabilityReport, ProviderConfig } from '@triad/contracts';
 import { Plus, Trash2 } from 'lucide-react';
 import { API_PRESETS, providerFromPreset, providerLabel } from '../lib/providers.js';
 import { StatusBadge } from './StatusBadge.js';
-import { Button, Mono } from './ui.js';
+import { Button, ConfirmDangerButton, Mono } from './ui.js';
 
 interface ProvidersEditorProps {
   providers: ProviderConfig[];
@@ -79,9 +79,11 @@ function ApiKeyControl({
           Store
         </Button>
         {stored && (
-          <Button variant="danger" disabled={busy} onClick={() => void onClear(providerId)}>
-            Remove
-          </Button>
+          <ConfirmDangerButton
+            label="Remove"
+            confirmLabel="Confirm remove"
+            onConfirm={() => onClear(providerId)}
+          />
         )}
       </div>
       <span className="block text-2xs text-fg-subtle">

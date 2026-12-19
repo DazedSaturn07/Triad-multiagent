@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -62,4 +62,13 @@ it('refuses the Linux fallback when no real keyring is available', async () => {
   } finally {
     Object.defineProperty(process, 'platform', { value: initial });
   }
+});
+
+it('serializes concurrent mutations and recovers from corrupted JSON', async () => {
+  await Promise.all([store.set('p1', 'secret-1'), store.set('p2', 'secret-2')]);
+  expect(await store.list()).toEqual(expect.arrayContaining(['p1', 'p2']));
+  writeFileSync(path, '{corrupted json', 'utf8');
+  expect(await store.list()).toEqual([]);
+  await store.set('p3', 'secret-3');
+  expect(await store.get('p3')).toBe('secret-3');
 });

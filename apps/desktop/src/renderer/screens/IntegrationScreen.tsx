@@ -1,5 +1,10 @@
-import { useEffect, useState } from 'react';
-import type { MergePreview, MissionDetail, ProviderConfig } from '@triad/contracts';
+import { useEffect, useRef, useState } from 'react';
+import {
+  ReviewVerdictSchema,
+  type MergePreview,
+  type MissionDetail,
+  type ProviderConfig,
+} from '@triad/contracts';
 import { GitMerge, Search } from 'lucide-react';
 import { StatusBadge } from '../components/StatusBadge.js';
 import {
@@ -41,13 +46,16 @@ export function IntegrationScreen({
 }: IntegrationScreenProps) {
   const [preview, setPreview] = useState<MergePreview | null>(null);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+  const activeMissionRef = useRef<string | null>(detail?.mission.id ?? null);
 
   const missionId = detail?.mission.id ?? null;
+  activeMissionRef.current = missionId;
   const queueTasks = detail ? detail.tasks.filter((t) => t.status === 'integration') : [];
   const previewStillQueued = preview ? queueTasks.some((t) => t.id === preview.taskId) : false;
 
   useEffect(() => {
     setPreview(null);
+    setBusyTaskId(null);
   }, [missionId]);
 
   useEffect(() => {
@@ -64,9 +72,16 @@ export function IntegrationScreen({
     );
   }
   const approval = detail.approvals.find(
-    (item) => item.taskId === preview?.taskId && item.action === 'merge_to_target',
+    (item) =>
+      item.taskId === preview?.taskId &&
+      item.action === 'merge_to_target' &&
+      item.status === 'pending',
   );
-  const reviewed = approval?.evidence.headSha === preview?.headSha && approval?.evidence.liveReview;
+  const parsedReview = ReviewVerdictSchema.safeParse(approval?.evidence.liveReview);
+  const reviewed =
+    approval?.evidence.headSha === preview?.headSha &&
+    parsedReview.success &&
+    parsedReview.data.verdict === 'approve';
   const diffText = preview ? preview.diffPreview || preview.diffStat || '(empty diff)' : '';
 
   return (
@@ -108,11 +123,17 @@ export function IntegrationScreen({
                       <Button
                         disabled={busyTaskId !== null}
                         onClick={async () => {
+                          const reqMission = missionId;
                           setBusyTaskId(t.id);
                           try {
-                            setPreview(await onPreviewMerge(t.id));
+                            const nextPreview = await onPreviewMerge(t.id);
+                            if (activeMissionRef.current === reqMission) {
+                              setPreview(nextPreview);
+                            }
                           } finally {
-                            setBusyTaskId(null);
+                            if (activeMissionRef.current === reqMission) {
+                              setBusyTaskId(null);
+                            }
                           }
                         }}
                       >

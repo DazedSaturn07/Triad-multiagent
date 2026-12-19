@@ -15,7 +15,7 @@
 // API keys stored in the app are encrypted for the app only. To test an API provider here,
 // set the environment variable named in its settings, or use Test in the app's Setup screen.
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -86,15 +86,24 @@ if (unknown.length > 0) {
 const providers = config.providers
   .filter((p) => (requested.length > 0 ? requested.includes(p.id) : p.enabled))
   .map((p) => {
-    const override = process.env[`TRIAD_MODEL_${p.id.toUpperCase().replace(/-/g, '_')}`];
-    return { ...p, enabled: true, model: override?.trim() || p.model };
+    const rawOverride = process.env[`TRIAD_MODEL_${p.id.toUpperCase().replace(/-/g, '_')}`];
+    const override = rawOverride?.trim();
+    if (override && override.startsWith('-')) {
+      console.error(`Invalid model override for ${p.id}: must not start with "-".`);
+      process.exit(2);
+    }
+    return { ...p, enabled: true, model: override || p.model };
   });
 if (providers.length === 0) {
   console.error('No providers to test. Enable one in the app or set TRIAD_LIVE_PROVIDERS.');
   process.exit(2);
 }
 const registry = buildAdapterRegistry(providers);
-const timeoutSeconds = Math.max(30, Number(process.env.TRIAD_LIVE_TIMEOUT_SECONDS ?? 300) || 300);
+const rawTimeout = Number(process.env.TRIAD_LIVE_TIMEOUT_SECONDS ?? 300);
+const timeoutSeconds =
+  Number.isFinite(rawTimeout) && rawTimeout > 0
+    ? Math.max(30, Math.min(3600, Math.floor(rawTimeout)))
+    : 300;
 
 async function git(cwd, args) {
   const res = await runGit(cwd, args);
@@ -178,7 +187,9 @@ async function smokeProvider(provider) {
     const readDirty = await git(repo.dir, ['status', '--porcelain']);
     const readProblems = [];
     if (read.status !== 'succeeded') readProblems.push(failureReason(read));
-    if (readDirty) readProblems.push(`working tree changed: ${readDirty}`);
+    if (readDirty) {
+      readProblems.push(`working tree changed: ${sanitizeStreamText(readDirty, 300)}`);
+    }
     if ((await git(repo.dir, ['rev-parse', 'HEAD'])) !== repo.baseSha) {
       readProblems.push('HEAD moved during the read-only run');
     }
@@ -200,7 +211,10 @@ async function smokeProvider(provider) {
       false,
     );
     const target = join(repo.dir, SMOKE_FILE);
-    const content = existsSync(target) ? readFileSync(target, 'utf8').trim() : null;
+    const content =
+      existsSync(target) && !lstatSync(target).isSymbolicLink() && lstatSync(target).isFile()
+        ? sanitizeStreamText(readFileSync(target, 'utf8').trim(), 500)
+        : null;
     const head = await git(repo.dir, ['rev-parse', 'HEAD']);
     const changed = (await git(repo.dir, ['diff', '--name-only', repo.baseSha]))
       .split('\n')
@@ -219,7 +233,7 @@ async function smokeProvider(provider) {
       reason: writeProblems.join('; ') || null,
     };
   } catch (err) {
-    const reason = `internal_error: ${err instanceof Error ? err.message : String(err)}`;
+    const reason = `internal_error: ${sanitizeStreamText(err instanceof Error ? err.message : String(err), 500)}`;
     if (result.read.verdict === 'skipped') result.read = { verdict: 'failed', reason };
     if (result.write.verdict === 'skipped') result.write = { verdict: 'failed', reason };
   }
@@ -234,21 +248,22 @@ for (const provider of providers) {
   results.push(await smokeProvider(provider));
 }
 
+const gitVersionRes = await runGit(rootDir, ['--version']);
 const report = {
   startedAt,
   finishedAt: new Date().toISOString(),
   environment: {
     platform: process.platform,
     node: process.version,
-    git: (await runGit(rootDir, ['--version'])).stdout.trim(),
+    git: gitVersionRes.exitCode === 0 ? gitVersionRes.stdout.trim() : 'unavailable',
   },
   timeoutSeconds,
   results,
 };
 const reportDir = join(rootDir, '.triad', 'live-smoke');
-mkdirSync(reportDir, { recursive: true });
+mkdirSync(reportDir, { recursive: true, mode: 0o700 });
 const reportPath = join(reportDir, `report-${startedAt.replace(/[:.]/g, '-')}.json`);
-writeFileSync(reportPath, JSON.stringify(report, null, 2));
+writeFileSync(reportPath, JSON.stringify(report, null, 2), { flag: 'wx', mode: 0o600 });
 
 for (const r of results) {
   const label = `${r.provider} (${r.model ?? 'default model'})`;

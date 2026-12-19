@@ -8,7 +8,7 @@ export const Sha256Schema = z
 export const GitShaSchema = z
   .string()
   .regex(/^[a-f0-9]{40,64}$/, 'Must be 40-64 char lowercase hex Git SHA');
-export const IsoDateTimeSchema = z.string().datetime({ offset: true });
+export const IsoDateTimeSchema = z.iso.datetime({ offset: true });
 
 /** Command-line agents with built-in adapters. Their ids double as provider ids. */
 export const CLI_PROVIDER_IDS = ['codex', 'claude', 'gemini'] as const;
@@ -25,6 +25,7 @@ export const MOCK_PROVIDER_ID = 'mock';
 /** Ids that API providers may not use. `auto` means "let the scheduler choose". */
 export const RESERVED_PROVIDER_IDS: readonly string[] = [
   ...CLI_PROVIDER_IDS,
+  'antigravity',
   MOCK_PROVIDER_ID,
   'auto',
 ];
@@ -187,6 +188,7 @@ export const AgentTaskSchema = z
       .refine((arr) => new Set(arr).size === arr.length, 'dependencies must contain unique items')
       .optional(),
     timeoutSeconds: z.number().int().min(30).max(14400),
+    /** @deprecated Unused; command safety is delegated to each provider CLI permission mode. */
     allowedCommands: z.array(z.string()).optional(),
     /** Repository paths the task is expected to touch. API workers use them to pick file context. */
     fileHints: z.array(z.string()).optional(),
@@ -234,14 +236,15 @@ export type MissionState = z.infer<typeof MissionStateSchema>;
 
 export const PlanTaskSchema = z
   .object({
-    id: z.string().min(1),
-    title: z.string().min(1),
-    objective: z.string().min(1),
+    id: z.string().min(1).max(120),
+    title: z.string().min(1).max(300),
+    objective: z.string().min(1).max(4000),
     dependencies: z
-      .array(z.string().min(1))
+      .array(z.string().min(1).max(120))
+      .max(100)
       .refine((arr) => new Set(arr).size === arr.length, 'dependencies must contain unique items'),
-    acceptanceCriteria: z.array(z.string().min(1)).min(1),
-    fileOwnershipHints: z.array(z.string().min(1)).optional(),
+    acceptanceCriteria: z.array(z.string().min(1).max(1000)).min(1).max(50),
+    fileOwnershipHints: z.array(z.string().min(1).max(400)).max(100).optional(),
     providerPreference: ProviderPreferenceSchema.optional(),
   })
   .strict();
@@ -249,11 +252,11 @@ export type PlanTask = z.infer<typeof PlanTaskSchema>;
 
 export const PlanSchema = z
   .object({
-    missionId: z.string().min(1),
+    missionId: z.string().min(1).max(120),
     revision: z.number().int().min(1),
-    summary: z.string().min(1),
-    questions: z.array(z.string()),
-    tasks: z.array(PlanTaskSchema).min(1),
+    summary: z.string().min(1).max(4000),
+    questions: z.array(z.string().max(1000)).max(50),
+    tasks: z.array(PlanTaskSchema).min(1).max(100),
   })
   .strict();
 export type Plan = z.infer<typeof PlanSchema>;
@@ -261,48 +264,49 @@ export type Plan = z.infer<typeof PlanSchema>;
 // ── Domain Entities & Collaboration Payloads ────────────────────────────────
 
 export const CritiqueFindingSchema = z.object({
-  id: z.string().min(1),
+  id: z.string().min(1).max(120),
   severity: z.enum(['critical', 'high', 'medium', 'low']),
-  impactedTaskId: z.string().nullable(),
-  evidence: z.string().min(1),
-  issue: z.string().min(1),
-  correction: z.string().min(1),
+  impactedTaskId: z.string().max(120).nullable(),
+  evidence: z.string().min(1).max(2000),
+  issue: z.string().min(1).max(1000),
+  correction: z.string().min(1).max(1000),
 });
 export type CritiqueFinding = z.infer<typeof CritiqueFindingSchema>;
 
 export const CritiqueReportSchema = z.object({
-  criticId: z.string().min(1),
+  criticId: z.string().min(1).max(120),
   provider: ProviderIdSchema,
   planRevision: z.number().int().min(1),
-  summary: z.string().min(1),
-  findings: z.array(CritiqueFindingSchema),
+  summary: z.string().min(1).max(4000),
+  findings: z.array(CritiqueFindingSchema).max(50),
   createdAt: IsoDateTimeSchema,
 });
 export type CritiqueReport = z.infer<typeof CritiqueReportSchema>;
 
 export const TestEvidenceSchema = z.object({
-  command: z.string().min(1),
+  command: z.string().min(1).max(1000),
   exitCode: z.number().int(),
   durationMs: z.number().int().min(0),
-  summary: z.string(),
+  summary: z.string().max(4000),
 });
 export type TestEvidence = z.infer<typeof TestEvidenceSchema>;
 
 export const WorkerReportSchema = z.object({
-  changedPaths: z.array(z.string()),
+  changedPaths: z.array(z.string().max(400)).max(2000),
   commitSha: GitShaSchema.nullable(),
-  testResults: z.array(TestEvidenceSchema),
-  blockers: z.array(z.string()),
-  unresolvedRisks: z.array(z.string()),
-  citedPacketIds: z.array(z.string()).default([]),
+  testResults: z.array(TestEvidenceSchema).max(100),
+  blockers: z.array(z.string().max(1000)).max(50),
+  unresolvedRisks: z.array(z.string().max(1000)).max(50),
+  citedPacketIds: z.array(z.string().max(120)).max(100).default([]),
   proposedContext: z
     .array(
       z.object({
         kind: ContextRecordKindSchema,
-        title: z.string().min(1),
-        body: z.string().min(1),
+        title: z.string().min(1).max(300),
+        body: z.string().min(1).max(4000),
       }),
     )
+    .max(20)
     .default([]),
 });
 export type WorkerReport = z.infer<typeof WorkerReportSchema>;
@@ -312,7 +316,7 @@ export type WorkerReport = z.infer<typeof WorkerReportSchema>;
  * file contents and Triad applies, commits, and reviews them.
  */
 export const ApiWorkerResponseSchema = z.object({
-  summary: z.string().default(''),
+  summary: z.string().max(4000).default(''),
   files: z
     .array(
       z.object({
@@ -322,14 +326,14 @@ export const ApiWorkerResponseSchema = z.object({
       }),
     )
     .max(60),
-  blockers: z.array(z.string()).default([]),
-  unresolvedRisks: z.array(z.string()).default([]),
+  blockers: z.array(z.string().max(1000)).max(50).default([]),
+  unresolvedRisks: z.array(z.string().max(1000)).max(50).default([]),
   proposedContext: z
     .array(
       z.object({
         kind: ContextRecordKindSchema,
-        title: z.string().min(1),
-        body: z.string().min(1),
+        title: z.string().min(1).max(300),
+        body: z.string().min(1).max(4000),
       }),
     )
     .max(20)
@@ -419,13 +423,47 @@ export const ProviderTestResultSchema = z.object({
 });
 export type ProviderTestResult = z.infer<typeof ProviderTestResultSchema>;
 
-const PRIVATE_IPV4 =
-  /^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})$/;
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0, nums[3] ?? 0];
+}
+
+function isPrivateIpv4(host: string): boolean {
+  const octets = parseIpv4Octets(host);
+  if (!octets) return false;
+  const [a, b] = octets;
+  return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+function isIpv6Loopback(bare: string): boolean {
+  if (bare === '::1') return true;
+  if (/^0{1,4}(?::0{1,4}){6}:0*1$/.test(bare)) return true;
+  const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(bare);
+  if (mapped?.[1]) {
+    const octets = parseIpv4Octets(mapped[1]);
+    return octets !== null && octets[0] === 127;
+  }
+  return false;
+}
 
 /** True for hosts on this machine. API keys are optional for these endpoints. */
 export function isLoopbackHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
-  return h === 'localhost' || h === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+  const h = host
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '');
+  if (h === 'localhost' || isIpv6Loopback(h)) return true;
+  const octets = parseIpv4Octets(h);
+  return octets !== null && octets[0] === 127;
 }
 
 /**
@@ -434,72 +472,113 @@ export function isLoopbackHost(host: string): boolean {
  */
 export function parseApiBaseUrl(raw: string): { protocol: 'http' | 'https'; host: string } | null {
   const match =
-    /^(https?):\/\/(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?(\/[^\s?#]*)?$/.exec(
+    /^(https?):\/\/(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?(\/[^\s?#]*)?$/.exec(
       raw.trim(),
     );
   if (!match) return null;
   const protocol = match[1] as 'http' | 'https';
-  const host = match[2] ?? '';
-  if (match[3] !== undefined && Number(match[3]) > 65535) return null;
-  if (protocol === 'http') {
-    const bare = host.replace(/^\[|\]$/g, '');
-    if (!isLoopbackHost(bare) && !PRIVATE_IPV4.test(bare)) return null;
+  const host = (match[2] ?? '').toLowerCase();
+  const bare = host.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!bare || bare.startsWith('.') || bare.includes('..')) return null;
+  if (match[3] !== undefined) {
+    const port = Number(match[3]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   }
+  if (/^\d+(?:\.\d+)*$/.test(bare) && !parseIpv4Octets(bare)) return null;
+  if (protocol === 'http' && !isLoopbackHost(bare) && !isPrivateIpv4(bare)) return null;
   return { protocol, host };
 }
 
-export const CliProviderConfigSchema = z.object({
-  id: ProviderIdSchema.refine((id) => id !== 'mock' && id !== 'auto', 'Reserved provider id.'),
-  type: z.literal('cli'),
-  // Older configs use the built-in id as the adapter kind.
-  adapter: z.enum(CLI_ADAPTER_KINDS).optional(),
-  label: z.string().trim().max(60).optional(),
-  codexHome: z.string().trim().min(1).max(500).optional(),
-  claudeHome: z.string().trim().min(1).max(500).optional(),
-  antigravityHome: z.string().trim().min(1).max(500).optional(),
-  accountName: z.string().trim().min(1).max(254).optional(),
-  binary: z.string().trim().min(1).max(500),
-  /** Optional model override passed to the CLI. Empty uses the CLI's own default. */
-  model: z
-    .string()
-    .trim()
-    .max(200)
-    .refine((model) => !model.startsWith('-'), 'A CLI model must not start with a dash.')
-    .default(''),
-  enabled: z.boolean(),
-});
+// eslint-disable-next-line no-control-regex
+const NO_NULL_OR_CTRL = /^[^\x00-\x1F\x7F]*$/;
+
+export const CliProviderConfigSchema = z
+  .object({
+    id: ProviderIdSchema.refine((id) => id !== 'mock' && id !== 'auto', 'Reserved provider id.'),
+    type: z.literal('cli'),
+    // Older configs use the built-in id as the adapter kind.
+    adapter: z.enum(CLI_ADAPTER_KINDS).optional(),
+    label: z.string().trim().max(60).regex(NO_NULL_OR_CTRL, 'Invalid characters.').optional(),
+    codexHome: z
+      .string()
+      .trim()
+      .min(1)
+      .max(500)
+      .regex(NO_NULL_OR_CTRL, 'Invalid path characters.')
+      .optional(),
+    claudeHome: z
+      .string()
+      .trim()
+      .min(1)
+      .max(500)
+      .regex(NO_NULL_OR_CTRL, 'Invalid path characters.')
+      .optional(),
+    antigravityHome: z
+      .string()
+      .trim()
+      .min(1)
+      .max(500)
+      .regex(NO_NULL_OR_CTRL, 'Invalid path characters.')
+      .optional(),
+    accountName: z
+      .string()
+      .trim()
+      .min(1)
+      .max(254)
+      .regex(NO_NULL_OR_CTRL, 'Invalid characters.')
+      .optional(),
+    binary: z
+      .string()
+      .trim()
+      .min(1)
+      .max(500)
+      .regex(NO_NULL_OR_CTRL, 'Invalid executable characters.'),
+    /** Optional model override passed to the CLI. Empty uses the CLI's own default. */
+    model: z
+      .string()
+      .trim()
+      .max(200)
+      .regex(NO_NULL_OR_CTRL, 'Invalid model characters.')
+      .refine((model) => !model.startsWith('-'), 'A CLI model must not start with a dash.')
+      .default(''),
+    enabled: z.boolean(),
+  })
+  .strict();
 export type CliProviderConfig = z.infer<typeof CliProviderConfigSchema>;
 
 export const ApiProtocolSchema = z.enum(['openai', 'anthropic']);
 export type ApiProtocol = z.infer<typeof ApiProtocolSchema>;
 
-export const ApiProviderConfigSchema = z.object({
-  id: ProviderIdSchema.refine(
-    (id) => !RESERVED_PROVIDER_IDS.includes(id),
-    'This id is reserved for a built-in provider.',
-  ),
-  type: z.literal('api'),
-  label: z.string().trim().min(1).max(60),
-  /** `openai` covers any OpenAI-compatible Chat Completions server, including local ones. */
-  protocol: ApiProtocolSchema,
-  baseUrl: z
-    .string()
-    .trim()
-    .refine(
-      (url) => parseApiBaseUrl(url) !== null,
-      'Use an https URL, or http only for localhost and private network addresses.',
+export const ApiProviderConfigSchema = z
+  .object({
+    id: ProviderIdSchema.refine(
+      (id) => !RESERVED_PROVIDER_IDS.includes(id),
+      'This id is reserved for a built-in provider.',
     ),
-  model: z.string().trim().max(200).default(''),
-  /** Environment variable that holds the API key. A key stored in Settings takes precedence. */
-  apiKeyEnv: z
-    .string()
-    .trim()
-    .regex(/^(?:[A-Za-z_][A-Za-z0-9_]{0,63})?$/, 'Use a valid environment variable name.')
-    .default(''),
-  /** Output limit sent to Anthropic-protocol endpoints, which require one. */
-  maxOutputTokens: z.number().int().min(256).max(200_000).default(16_384),
-  enabled: z.boolean(),
-});
+    type: z.literal('api'),
+    label: z.string().trim().min(1).max(60).regex(NO_NULL_OR_CTRL, 'Invalid characters.'),
+    /** `openai` covers any OpenAI-compatible Chat Completions server, including local ones. */
+    protocol: ApiProtocolSchema,
+    baseUrl: z
+      .string()
+      .trim()
+      .max(1000)
+      .refine(
+        (url) => parseApiBaseUrl(url) !== null,
+        'Use an https URL, or http only for localhost and private network addresses.',
+      ),
+    model: z.string().trim().max(200).regex(NO_NULL_OR_CTRL, 'Invalid characters.').default(''),
+    /** Environment variable that holds the API key. A key stored in Settings takes precedence. */
+    apiKeyEnv: z
+      .string()
+      .trim()
+      .regex(/^(?:[A-Za-z_][A-Za-z0-9_]{0,63})?$/, 'Use a valid environment variable name.')
+      .default(''),
+    /** Output limit sent to Anthropic-protocol endpoints, which require one. */
+    maxOutputTokens: z.number().int().min(256).max(200_000).default(16_384),
+    enabled: z.boolean(),
+  })
+  .strict();
 export type ApiProviderConfig = z.infer<typeof ApiProviderConfigSchema>;
 
 export const ProviderConfigSchema = z.preprocess(
@@ -549,70 +628,75 @@ export function subscriptionVendor(provider: ProviderConfig): SubscriptionVendor
     : (SUBSCRIPTION_VENDORS.find((vendor) => vendor === kind) ?? null);
 }
 
-export const TriadConfigSchema = z.object({
-  appName: z.literal('Triad').default('Triad'),
-  mode: z.literal('local-first').default('local-first'),
-  executionMode: z.enum(['live', 'mock']).default('live'),
-  providers: z
-    .array(ProviderConfigSchema)
-    .max(32)
-    .superRefine((providers, ctx) => {
-      const seen = new Set<string>();
-      const counts = new Map<SubscriptionVendor, number>();
-      let sharedAntigravity = false;
-      providers.forEach((p, index) => {
-        if (seen.has(p.id)) {
-          ctx.addIssue({
-            code: 'custom',
-            path: [index, 'id'],
-            message: `Duplicate provider id "${p.id}".`,
-          });
-        }
-        seen.add(p.id);
-        // Keep legacy default slots usable alongside dedicated sign-ins. Their stock entries
-        // have no profile label or account directory and do not represent a stored account.
-        if (p.type === 'cli' && p.adapter === 'antigravity' && !p.antigravityHome) {
-          if (sharedAntigravity)
+export const TriadConfigSchema = z
+  .object({
+    appName: z.literal('Triad').default('Triad'),
+    mode: z.literal('local-first').default('local-first'),
+    executionMode: z.enum(['live', 'mock']).default('live'),
+    providers: z
+      .array(ProviderConfigSchema)
+      .max(32)
+      .superRefine((providers, ctx) => {
+        const seen = new Set<string>();
+        const counts = new Map<SubscriptionVendor, number>();
+        let sharedAntigravity = false;
+        providers.forEach((p, index) => {
+          if (seen.has(p.id)) {
             ctx.addIssue({
               code: 'custom',
               path: [index, 'id'],
-              message: 'Additional Antigravity accounts need separate profile directories.',
+              message: `Duplicate provider id "${p.id}".`,
             });
-          sharedAntigravity = true;
-        }
-        const googleApi =
-          p.type === 'api' &&
-          parseApiBaseUrl(p.baseUrl)?.host === 'generativelanguage.googleapis.com';
-        const vendor = googleApi ? 'antigravity' : subscriptionVendor(p);
-        if (!vendor || (p.type === 'cli' && !p.adapter && !p.codexHome && !p.claudeHome)) return;
-        const count = (counts.get(vendor) ?? 0) + 1;
-        counts.set(vendor, count);
-        if (count > MAX_PROVIDER_ACCOUNTS) {
-          ctx.addIssue({
-            code: 'custom',
-            path: [index, 'id'],
-            message: 'A provider can have at most seven saved account profiles.',
-          });
-        }
-      });
-    })
-    .default([
-      { id: 'codex', type: 'cli', binary: 'codex', model: '', enabled: true },
-      { id: 'claude', type: 'cli', binary: 'claude', model: '', enabled: true },
-      { id: 'gemini', type: 'cli', binary: 'gemini', model: '', enabled: true },
-    ]),
-  limits: z
-    .object({
-      maxConcurrentRuns: z.number().int().min(1).max(MAX_MISSION_WORKERS).default(3),
-      maxCritiqueRounds: z.number().int().min(0).max(5).default(2),
-      maxFixAttempts: z.number().int().min(0).max(5).default(2),
-      runTimeoutSeconds: z.number().int().min(30).max(14400).default(1800),
-      maxContextChars: z.number().int().min(2000).max(200000).default(50000),
-      maxLogBytesPerRun: z.number().int().min(10000).max(50_000_000).default(5_000_000),
-      logRetentionDays: z.number().int().min(1).max(365).default(7),
-    })
-    .prefault({}),
-});
+          }
+          seen.add(p.id);
+          // Keep legacy default slots usable alongside dedicated sign-ins. Their stock entries
+          // have no profile label or account directory and do not represent a stored account.
+          if (p.type === 'cli' && p.adapter === 'antigravity' && !p.antigravityHome) {
+            if (sharedAntigravity)
+              ctx.addIssue({
+                code: 'custom',
+                path: [index, 'id'],
+                message: 'Additional Antigravity accounts need separate profile directories.',
+              });
+            sharedAntigravity = true;
+          }
+          const parsedHost =
+            p.type === 'api'
+              ? parseApiBaseUrl(p.baseUrl)?.host.toLowerCase().replace(/\.$/, '')
+              : undefined;
+          const googleApi = parsedHost === 'generativelanguage.googleapis.com';
+          const vendor = googleApi ? 'antigravity' : subscriptionVendor(p);
+          if (!vendor || (p.type === 'cli' && !p.adapter && !p.codexHome && !p.claudeHome)) return;
+          const count = (counts.get(vendor) ?? 0) + 1;
+          counts.set(vendor, count);
+          if (count > MAX_PROVIDER_ACCOUNTS) {
+            ctx.addIssue({
+              code: 'custom',
+              path: [index, 'id'],
+              message: 'A provider can have at most seven saved account profiles.',
+            });
+          }
+        });
+      })
+      .default([
+        { id: 'codex', type: 'cli', binary: 'codex', model: '', enabled: true },
+        { id: 'claude', type: 'cli', binary: 'claude', model: '', enabled: true },
+        { id: 'gemini', type: 'cli', binary: 'gemini', model: '', enabled: true },
+      ]),
+    limits: z
+      .object({
+        maxConcurrentRuns: z.number().int().min(1).max(MAX_MISSION_WORKERS).default(3),
+        maxCritiqueRounds: z.number().int().min(0).max(5).default(2),
+        maxFixAttempts: z.number().int().min(0).max(5).default(2),
+        runTimeoutSeconds: z.number().int().min(30).max(14400).default(1800),
+        maxContextChars: z.number().int().min(2000).max(200000).default(50000),
+        maxLogBytesPerRun: z.number().int().min(10000).max(50_000_000).default(5_000_000),
+        logRetentionDays: z.number().int().min(1).max(365).default(7),
+      })
+      .strict()
+      .prefault({}),
+  })
+  .strict();
 export type TriadConfig = z.infer<typeof TriadConfigSchema>;
 
 // ── Entities returned by IPC & Storage ──────────────────────────────────────
@@ -646,7 +730,7 @@ export type MissionProviders = z.infer<typeof MissionProvidersSchema>;
 export const MissionSchema = z.object({
   id: z.string().min(1),
   projectId: z.string().min(1),
-  prompt: z.string().min(1),
+  prompt: z.string().min(1).max(20_000),
   providers: MissionProvidersSchema.nullable().optional(),
   status: MissionStatusSchema,
   approvedPlanRevision: z.number().int().min(0),

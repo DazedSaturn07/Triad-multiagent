@@ -51,6 +51,8 @@ export async function installProviderCli(
       'user',
       '--silent',
       '--disable-interactivity',
+      '--accept-source-agreements',
+      '--accept-package-agreements',
     ],
     240_000,
   );
@@ -95,10 +97,18 @@ export async function installAntigravity(
   } finally {
     await manifestReader.cancel().catch(() => undefined);
   }
-  const manifest = JSON.parse(Buffer.concat(manifestChunks).toString('utf8')) as {
-    url?: unknown;
-    sha512?: unknown;
-  } | null;
+  let manifest: { url?: unknown; sha512?: unknown } | null;
+  try {
+    manifest = JSON.parse(Buffer.concat(manifestChunks).toString('utf8')) as {
+      url?: unknown;
+      sha512?: unknown;
+    } | null;
+  } catch {
+    throw new OrchestratorError(
+      'CLI_INSTALL_FAILED',
+      'Google’s release manifest is not valid JSON.',
+    );
+  }
   if (
     typeof manifest?.url !== 'string' ||
     typeof manifest.sha512 !== 'string' ||
@@ -106,8 +116,24 @@ export async function installAntigravity(
   ) {
     throw new OrchestratorError('CLI_INSTALL_FAILED', 'Google’s release manifest is incomplete.');
   }
-  const url = new URL(manifest.url);
-  if (url.origin !== 'https://storage.googleapis.com' || url.username || url.password) {
+  let url: URL;
+  try {
+    url = new URL(manifest.url);
+  } catch {
+    throw new OrchestratorError(
+      'CLI_INSTALL_FAILED',
+      'Google’s release manifest contains an invalid download URL.',
+    );
+  }
+  if (
+    url.protocol !== 'https:' ||
+    url.origin !== 'https://storage.googleapis.com' ||
+    url.username ||
+    url.password ||
+    url.port ||
+    url.hash ||
+    !/^\/[a-z0-9._-]+\/.+\.exe$/i.test(url.pathname)
+  ) {
     throw new OrchestratorError(
       'CLI_INSTALL_FAILED',
       'Google’s release download has an unexpected origin.',
@@ -137,9 +163,14 @@ export async function installAntigravity(
         const { done, value } = await reader.read();
         if (done) break;
         size += value.byteLength;
-        if (size > MAX_CLI_BYTES) throw new Error('Antigravity download exceeded the size limit.');
+        if (size > MAX_CLI_BYTES) {
+          throw new OrchestratorError(
+            'CLI_INSTALL_FAILED',
+            'The Antigravity download exceeds the size limit.',
+          );
+        }
         checksum.update(value);
-        await file.writeFile(value);
+        await file.write(value);
       }
     } finally {
       await reader.cancel().catch(() => undefined);
@@ -151,7 +182,18 @@ export async function installAntigravity(
         'The Antigravity checksum did not match Google’s release manifest.',
       );
     }
-    await rename(staging, join(binDir, 'agy.exe'));
+    try {
+      await rename(staging, join(binDir, 'agy.exe'));
+    } catch (err) {
+      const code = err instanceof Error && 'code' in err ? String(err.code) : '';
+      if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+        throw new OrchestratorError(
+          'CLI_INSTALL_FAILED',
+          'Could not replace agy.exe because it is currently in use. Close running Antigravity sessions and try again.',
+        );
+      }
+      throw err;
+    }
   } finally {
     await rm(staging, { force: true });
   }

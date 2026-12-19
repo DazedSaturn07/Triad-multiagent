@@ -48,7 +48,10 @@ export function SetupScreen({
 
   const displayedCapabilities = capabilities.filter(
     ({ provider, status }) =>
-      !(['codex', 'claude', 'gemini'].includes(provider) && status === 'binary_missing'),
+      !(
+        ['codex', 'claude', 'gemini', 'antigravity'].includes(provider) &&
+        status === 'binary_missing'
+      ),
   );
   const hasLiveProvider = displayedCapabilities.some(
     (c) => c.kind !== 'mock' && c.status === 'available',
@@ -116,7 +119,7 @@ export function SetupScreen({
             spellCheck={false}
             className="field flex-1 font-mono text-xs"
           />
-          <Button onClick={() => void handleBrowse()}>
+          <Button disabled={opening} onClick={() => void handleBrowse()}>
             <FolderOpen /> Browse
           </Button>
           <Button variant="primary" type="submit" disabled={opening || !repoInput.trim()}>
@@ -138,19 +141,11 @@ export function SetupScreen({
                 {projects.map((proj) => {
                   const active = activeProject?.id === proj.id;
                   return (
-                    <tr
-                      key={proj.id}
-                      onClick={() => {
-                        setRepoInput(proj.repoPath);
-                        onSelectProject(proj);
-                      }}
-                      className={`cursor-pointer ${active ? 'bg-raised' : ''}`}
-                    >
+                    <tr key={proj.id} className={active ? 'bg-raised' : ''}>
                       <td className="font-medium whitespace-nowrap">
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
+                          onClick={() => {
                             setRepoInput(proj.repoPath);
                             onSelectProject(proj);
                           }}
@@ -231,7 +226,9 @@ export function SetupScreen({
                         {test && (
                           <div className={`mt-1 break-words ${test.ok ? 'text-ok' : 'text-bad'}`}>
                             Test{' '}
-                            {test.ok ? 'passed' : `failed (${test.errorClass?.replace(/_/g, ' ')})`}
+                            {test.ok
+                              ? 'passed'
+                              : `failed${test.errorClass ? ` (${test.errorClass.replace(/_/g, ' ')})` : ''}`}
                             : {test.message}
                           </div>
                         )}

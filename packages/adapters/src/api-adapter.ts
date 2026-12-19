@@ -1,22 +1,23 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
-  existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   ApiWorkerResponseSchema,
   isLoopbackHost,
   isProtectedPath,
   normalizeWorkerPath,
   parseApiBaseUrl,
+  redactSecrets,
   sanitizeStreamText,
   type AgentEvent,
   type ApiProtocol,
@@ -24,6 +25,7 @@ import {
   type FailureClass,
   type WorkerReport,
 } from '@triad/contracts';
+import { terminateProcessTree } from '@triad/core';
 import { classifyProviderFailure } from './parsers.js';
 import type { AgentAdapter, AgentRunHandle, AgentRunOutcome, AgentRunRequest } from './types.js';
 
@@ -187,46 +189,146 @@ function looseModelMatch(wanted: string, offered: readonly string[]): boolean {
   return offered.some((m) => norm(m) === target);
 }
 
-/** Lists tracked and untracked (not ignored) files with `git`, without a shell. */
-function listRepositoryFiles(cwd: string, timeoutMs = 15_000): Promise<string[]> {
+const GIT_LOCAL_CONFIG = [
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'commit.gpgSign=false',
+  '-c',
+  'credential.helper=',
+  '-c',
+  'submodule.recurse=false',
+  '-c',
+  'gc.auto=0',
+  '-c',
+  'maintenance.auto=false',
+  '-c',
+  'core.pager=',
+  '-c',
+  'core.editor=',
+  '-c',
+  'core.askPass=',
+  '-c',
+  'core.sshCommand=',
+  '-c',
+  'merge.tool=',
+  '-c',
+  'diff.external=',
+] as const;
+
+function buildHardenedGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toUpperCase().startsWith('GIT_')) continue;
+    env[key] = value;
+  }
+  env.GIT_TERMINAL_PROMPT = '0';
+  env.GIT_ALLOW_PROTOCOL = '';
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  env.GIT_ATTR_NOSYSTEM = '1';
+  return env;
+}
+
+function realpathNative(p: string): string {
+  return typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
+}
+
+/** Lists tracked and untracked (not ignored) files with hardened `git`, without a shell. */
+function listRepositoryFiles(
+  cwd: string,
+  signal?: AbortSignal,
+  timeoutMs = 15_000,
+): Promise<string[]> {
   return new Promise((resolveList) => {
-    let out = '';
+    if (signal?.aborted) {
+      resolveList([]);
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let truncated = false;
     let settled = false;
+    const maxBytes = 4_000_000;
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(
+        'git',
+        [...GIT_LOCAL_CONFIG, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+        {
+          cwd,
+          shell: false,
+          windowsHide: true,
+          detached: process.platform !== 'win32',
+          env: buildHardenedGitEnv(),
+        },
+      );
+    } catch {
+      resolveList([]);
+      return;
+    }
+
+    const onAbort = () => {
+      void terminateProcessTree(child).catch(() => undefined);
+      finish([]);
+    };
+
     const finish = (files: string[]) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolveList(files);
     };
-    const child = spawn('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
-      cwd,
-      shell: false,
-      windowsHide: true,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-    });
+
+    signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
-      child.kill();
+      void terminateProcessTree(child).catch(() => undefined);
       finish([]);
     }, timeoutMs);
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (out.length < 4_000_000) out += chunk.toString('utf8');
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (bytes >= maxBytes) return;
+      if (bytes + chunk.length > maxBytes) {
+        chunks.push(chunk.subarray(0, maxBytes - bytes));
+        bytes = maxBytes;
+        truncated = true;
+        return;
+      }
+      chunks.push(chunk);
+      bytes += chunk.length;
     });
     child.on('error', () => finish([]));
     child.on('close', (code) => {
-      finish(code === 0 ? out.split('\0').filter((f) => f && !f.startsWith('.triad/')) : []);
+      if (code !== 0) {
+        finish([]);
+        return;
+      }
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const parts = raw.split('\0');
+      if (truncated && parts.length > 0) parts.pop();
+      const filtered = parts.filter((f) => {
+        if (!f) return false;
+        const lower = f.replace(/\\/g, '/').toLowerCase();
+        if (lower.startsWith('.triad/') || lower === '.triad') return false;
+        return !isProtectedPath(f);
+      });
+      finish(filtered);
     });
   });
 }
 
 function readTextFile(root: string, relPath: string, maxChars: number): string | null {
-  if (isProtectedPath(relPath)) return null;
-  const full = join(root, relPath);
+  const safePath = resolveInsideRoot(root, relPath);
+  if (!safePath) return null;
   try {
-    const st = statSync(full);
-    if (!st.isFile() || st.size > 2_000_000) return null;
-    const buf = readFileSync(full);
+    const lst = lstatSync(safePath);
+    if (!lst.isFile() || lst.isSymbolicLink() || lst.size > 2_000_000) return null;
+    const buf = readFileSync(safePath);
     if (buf.includes(0)) return null;
-    const text = buf.toString('utf8');
+    const text = redactSecrets(buf.toString('utf8'));
     return text.length > maxChars ? `${text.slice(0, maxChars)}\n[truncated]` : text;
   } catch {
     return null;
@@ -234,8 +336,18 @@ function readTextFile(root: string, relPath: string, maxChars: number): string |
 }
 
 /** Builds a bounded snapshot of the repository so a model can see what it is changing. */
-async function buildRepositorySnapshot(root: string, hints: readonly string[]): Promise<string> {
-  const files = await listRepositoryFiles(root);
+async function buildRepositorySnapshot(
+  root: string,
+  hints: readonly string[],
+  signal?: AbortSignal,
+): Promise<string> {
+  let realRoot: string;
+  try {
+    realRoot = realpathNative(root);
+  } catch {
+    return '';
+  }
+  const files = await listRepositoryFiles(realRoot, signal);
   if (files.length === 0) return '';
   const lines: string[] = ['# Repository files'];
   lines.push(...files.slice(0, MAX_LISTED_FILES));
@@ -254,7 +366,7 @@ async function buildRepositorySnapshot(root: string, hints: readonly string[]): 
   const sections: string[] = [];
   for (const file of selected) {
     if (budget <= 500) break;
-    const text = readTextFile(root, file, Math.min(MAX_SINGLE_FILE_CHARS, budget));
+    const text = readTextFile(realRoot, file, Math.min(MAX_SINGLE_FILE_CHARS, budget));
     if (text === null) continue;
     sections.push(`## ${file}\n\`\`\`\n${text}\n\`\`\``);
     budget -= text.length;
@@ -265,25 +377,72 @@ async function buildRepositorySnapshot(root: string, hints: readonly string[]): 
   return lines.join('\n');
 }
 
-/** Resolves a validated relative path and confirms it cannot escape `root` through symlinks. */
-function resolveInsideRoot(root: string, relPath: string): string | null {
-  const target = resolve(root, ...relPath.split('/'));
-  const rel = relative(root, target);
-  if (!rel || rel.startsWith('..') || resolve(root, rel) !== target) return null;
-  let probe = target;
-  while (!existsSync(probe)) {
-    const parent = dirname(probe);
-    if (parent === probe) return null;
-    probe = parent;
+/**
+ * Resolves a validated relative path inside `root`, rejecting any symlink/junction segment
+ * (including dangling symlinks and directory symlinks pointing to `.git`/`.triad`), canonical
+ * escapes, and protected targets after NTFS 8.3 canonicalization.
+ */
+function resolveInsideRoot(root: string, rawRelPath: string): string | null {
+  const relPath = normalizeWorkerPath(rawRelPath);
+  if (!relPath) return null;
+  let realRoot: string;
+  try {
+    realRoot = realpathNative(root);
+  } catch {
+    return null;
   }
-  if (probe === target && lstatSync(target).isSymbolicLink()) return null;
-  const real = realpathSync(probe);
-  const insideRoot =
-    process.platform === 'win32'
-      ? real.toLowerCase() === root.toLowerCase() ||
-        real.toLowerCase().startsWith(root.toLowerCase() + sep)
-      : real === root || real.startsWith(root + sep);
-  return insideRoot ? target : null;
+
+  const segments = relPath.split('/');
+  let current = realRoot;
+  let deepestExisting = realRoot;
+  let hitMissing = false;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i] ?? '';
+    current = join(current, seg);
+    if (hitMissing) continue;
+
+    let st;
+    try {
+      st = lstatSync(current);
+    } catch {
+      hitMissing = true;
+      continue;
+    }
+    if (st.isSymbolicLink()) return null;
+    if (i < segments.length - 1 && !st.isDirectory()) return null;
+    deepestExisting = current;
+  }
+
+  let realAncestor: string;
+  try {
+    realAncestor = realpathNative(deepestExisting);
+  } catch {
+    return null;
+  }
+
+  const ancestorRel = relative(realRoot, realAncestor);
+  if (isAbsolute(ancestorRel) || ancestorRel === '..' || ancestorRel.startsWith('..' + sep)) {
+    return null;
+  }
+  if (ancestorRel) {
+    const canonRel = ancestorRel.split(sep).join('/');
+    if (!normalizeWorkerPath(canonRel) || isProtectedPath(canonRel)) {
+      return null;
+    }
+  }
+
+  const target = resolve(realRoot, ...segments);
+  const targetRel = relative(realRoot, target);
+  if (
+    !targetRel ||
+    isAbsolute(targetRel) ||
+    targetRel === '..' ||
+    targetRel.startsWith('..' + sep)
+  ) {
+    return null;
+  }
+  return target;
 }
 
 /**
@@ -303,7 +462,11 @@ export class ApiModelAdapter implements AgentAdapter {
   constructor(options: ApiModelAdapterOptions) {
     this.options = options;
     this.id = options.id;
-    this.baseUrl = stripTrailingSlashes(options.baseUrl.trim());
+    const cleaned = stripTrailingSlashes(options.baseUrl.trim());
+    if (!parseApiBaseUrl(cleaned)) {
+      throw new Error(`Invalid API base URL for provider "${options.id}".`);
+    }
+    this.baseUrl = cleaned;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
@@ -457,6 +620,11 @@ export class ApiModelAdapter implements AgentAdapter {
     request: AgentRunRequest,
     emit: (event: AgentEvent) => void,
   ): Promise<AgentRunHandle> {
+    const previous = this.active.get(request.runId);
+    if (previous) {
+      previous.cancelled = true;
+      previous.controller.abort();
+    }
     const controller = new AbortController();
     const state: ActiveRequest = { controller, cancelled: false };
     this.active.set(request.runId, state);
@@ -481,12 +649,18 @@ export class ApiModelAdapter implements AgentAdapter {
       controller.abort();
     }, request.task.timeoutSeconds * 1000);
 
-    emitNext('started', {
-      provider: this.id,
-      model: this.options.model,
-      endpoint: this.baseUrl,
-      readOnly: Boolean(request.readOnly),
-    });
+    try {
+      emitNext('started', {
+        provider: this.id,
+        model: this.options.model,
+        endpoint: this.baseUrl,
+        readOnly: Boolean(request.readOnly),
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      this.active.delete(request.runId);
+      throw err;
+    }
 
     const finish = (
       status: AgentRunOutcome['status'],
@@ -541,6 +715,7 @@ export class ApiModelAdapter implements AgentAdapter {
         const snapshot = await buildRepositorySnapshot(
           request.task.worktreePath,
           request.task.fileHints ?? [],
+          controller.signal,
         );
         const userContent = snapshot ? `${request.prompt}\n\n${snapshot}` : request.prompt;
         emitNext('progress', { stage: 'request', model, promptChars: userContent.length });
@@ -706,7 +881,7 @@ export class ApiModelAdapter implements AgentAdapter {
       );
     }
 
-    const root = realpathSync(request.task.worktreePath);
+    const root = realpathNative(request.task.worktreePath);
     const planned: Array<{
       path: string;
       target: string;
@@ -721,6 +896,15 @@ export class ApiModelAdapter implements AgentAdapter {
       if (!relPath || !target) {
         rejected.push(file.path);
         continue;
+      }
+      try {
+        const existing = lstatSync(target);
+        if (existing.isSymbolicLink() || (existing.isFile() && existing.nlink > 1)) {
+          rejected.push(file.path);
+          continue;
+        }
+      } catch {
+        // Non-existent target is fine for write or no-op delete.
       }
       if (file.action === 'write' && file.content === undefined) {
         return finish('failed', 'invalid_output', text, `No content given for ${relPath}.`);
@@ -746,18 +930,58 @@ export class ApiModelAdapter implements AgentAdapter {
       );
     }
 
+    const rollback: Array<{ target: string; prior: Buffer | null }> = [];
     const changedPaths: string[] = [];
-    for (const edit of planned) {
-      if (edit.action === 'delete') {
-        if (existsSync(edit.target) && statSync(edit.target).isFile()) {
-          unlinkSync(edit.target);
-          changedPaths.push(edit.path);
+    try {
+      for (const edit of planned) {
+        if (!resolveInsideRoot(root, edit.path)) {
+          throw new ApiRequestError(
+            'unsafe_action',
+            `Path changed during write validation: ${edit.path}`,
+          );
         }
-        continue;
+        let prior: Buffer | null = null;
+        try {
+          const st = lstatSync(edit.target);
+          if (st.isSymbolicLink() || (st.isFile() && st.nlink > 1)) {
+            throw new ApiRequestError('unsafe_action', `Unsafe link detected at ${edit.path}`);
+          }
+          if (st.isFile()) prior = readFileSync(edit.target);
+        } catch (err) {
+          if (err instanceof ApiRequestError) throw err;
+        }
+        if (edit.action === 'delete') {
+          if (prior !== null && statSync(edit.target).isFile()) {
+            unlinkSync(edit.target);
+            rollback.push({ target: edit.target, prior });
+            changedPaths.push(edit.path);
+          }
+          continue;
+        }
+        mkdirSync(dirname(edit.target), { recursive: true });
+        writeFileSync(edit.target, edit.content, 'utf8');
+        rollback.push({ target: edit.target, prior });
+        changedPaths.push(edit.path);
       }
-      mkdirSync(dirname(edit.target), { recursive: true });
-      writeFileSync(edit.target, edit.content, 'utf8');
-      changedPaths.push(edit.path);
+    } catch (err) {
+      for (let i = rollback.length - 1; i >= 0; i -= 1) {
+        const entry = rollback[i];
+        if (!entry) continue;
+        try {
+          if (entry.prior === null) {
+            rmSync(entry.target, { force: true });
+          } else {
+            writeFileSync(entry.target, entry.prior);
+          }
+        } catch {
+          // Best-effort rollback
+        }
+      }
+      if (err instanceof ApiRequestError) {
+        return finish('failed', err.errorClass, text, err.message);
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return finish('failed', 'internal_error', text, `Failed to apply edits: ${message}`);
     }
     emitNext('artifact', { changedPaths, summary: sanitizeStreamText(parsed.data.summary, 1000) });
 

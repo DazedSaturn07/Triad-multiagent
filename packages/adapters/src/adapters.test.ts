@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -9,7 +9,10 @@ import {
   CodexAdapter,
   GeminiAdapter,
   MockAgentAdapter,
+  buildChildEnv,
   classifyProviderFailure,
+  cliProfileEnvironment,
+  extractNodeEntryFromWindowsCmdShim,
   extractProviderErrorMessage,
   isProcessAlive,
   parseAntigravityLine,
@@ -363,5 +366,66 @@ describe('adapter probe and process-tree supervision', () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
+  });
+
+  it('hardens child env allowlist, shim containment, parser errors, and model flags', () => {
+    const origSecret = process.env.TRIAD_UNRELATED_SECRET;
+    process.env.TRIAD_UNRELATED_SECRET = 'must-not-leak';
+    try {
+      const env = buildChildEnv({ OPENAI_API_KEY: undefined });
+      expect(env.TRIAD_UNRELATED_SECRET).toBeUndefined();
+      expect(env.OPENAI_API_KEY).toBeUndefined();
+    } finally {
+      if (origSecret === undefined) delete process.env.TRIAD_UNRELATED_SECRET;
+      else process.env.TRIAD_UNRELATED_SECRET = origSecret;
+    }
+
+    const codexIsolated = cliProfileEnvironment('codex', { codexHome: '/tmp/c1' });
+    expect('OPENAI_API_KEY' in codexIsolated && codexIsolated.OPENAI_API_KEY === undefined).toBe(
+      true,
+    );
+
+    const shimDir = mkdtempSync(join(tmpdir(), 'triad-shim-'));
+    try {
+      const outside = join(shimDir, 'escape.js');
+      writeFileSync(outside, 'console.log(1);');
+      const sub = join(shimDir, 'bin');
+      mkdirSync(sub);
+      const shim = join(sub, 'bad.cmd');
+      writeFileSync(shim, '"%_prog%" "%dp0%\\..\\escape.js" %*\r\n');
+      expect(extractNodeEntryFromWindowsCmdShim(shim)).toBeNull();
+    } finally {
+      rmSync(shimDir, { recursive: true, force: true });
+    }
+
+    expect(
+      classifyProviderFailure({
+        exitCode: 1,
+        stderr: 'line 1401 failed near id 2429',
+        stdout: 'rate limit unauthorized invalid api key',
+        timedOut: false,
+        cancelled: false,
+      }),
+    ).toBe('internal_error');
+
+    expect(parseCodexLine(JSON.stringify({ type: 'error', message: 'boom' })).terminalError).toBe(
+      'boom',
+    );
+    expect(
+      parseClaudeLine(JSON.stringify({ type: 'result', is_error: true, result: 'denied' }))
+        .terminalError,
+    ).toBe('denied');
+    expect(
+      parseGeminiLine(JSON.stringify({ type: 'message', role: 'user', content: 'TRIAD_OK' })).text,
+    ).toBeUndefined();
+    expect(
+      parseGeminiLine(JSON.stringify({ type: 'result', status: 'error', error: 'bad' }))
+        .terminalError,
+    ).toBe('bad');
+    expect(
+      parseAntigravityLine(JSON.stringify({ event: 'result', result: { response: 'recovered' } }))
+        .clearTerminalError,
+    ).toBe(true);
+    expect(() => new CodexAdapter({ model: '--dangerously-skip-permissions' })).toThrow();
   });
 });

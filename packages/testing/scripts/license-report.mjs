@@ -18,19 +18,27 @@ if (!existsSync(lockPath)) {
 const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
 
 const rows = [];
+const tableCell = (value) =>
+  String(value ?? '')
+    .replaceAll('\\', '\\\\')
+    .replaceAll('|', '\\|')
+    .replace(/[\r\n]+/g, ' ');
 for (const [key, entry] of Object.entries(lock.packages ?? {})) {
   // Skip the root, workspace packages and their links, and dev-only dependencies.
-  if (!key.startsWith('node_modules/') || entry.link || entry.dev || entry.devOptional) continue;
-  if (key.startsWith('node_modules/@triad/')) continue;
+  const isProdNodeModule =
+    key.startsWith('node_modules/') || /^apps\/[^/]+\/node_modules\//.test(key);
+  if (!isProdNodeModule || entry.link || entry.dev || entry.devOptional) continue;
+  if (/(?:^|\/)node_modules\/@triad\//.test(key)) continue;
   const manifestPath = join(rootDir, key, 'package.json');
   if (!existsSync(manifestPath)) continue; // optional dependency for another platform
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  const license =
+  const rawLicense =
     typeof manifest.license === 'string'
-      ? manifest.license
+      ? manifest.license.trim()
       : (manifest.license?.type ??
         manifest.licenses?.map((l) => l.type ?? l).join(' OR ') ??
-        'UNKNOWN');
+        '');
+  const license = rawLicense || 'UNKNOWN';
   const repository =
     typeof manifest.repository === 'string' ? manifest.repository : manifest.repository?.url;
   rows.push({
@@ -56,7 +64,10 @@ const lines = [
   '',
   '| Package | Version | License | Repository |',
   '| --- | --- | --- | --- |',
-  ...rows.map((r) => `| ${r.name} | ${r.version} | ${r.license} | ${r.repository} |`),
+  ...rows.map(
+    (r) =>
+      `| ${tableCell(r.name)} | ${tableCell(r.version)} | ${tableCell(r.license)} | ${tableCell(r.repository)} |`,
+  ),
   '',
   '## Bundled runtime',
   '',
@@ -64,7 +75,7 @@ const lines = [
     ? `The packaged desktop app ships Electron ${electron.version} (${electron.license}), which bundles Chromium and Node.js. electron-builder copies their notices into the release as \`LICENSE.electron.txt\` and \`LICENSES.chromium.html\`.`
     : 'The packaged desktop app ships Electron, which bundles Chromium and Node.js.',
   '',
-  'Provider CLIs (Codex CLI, Claude Code, Gemini CLI) are not bundled. Users install and license them separately.',
+  'Provider CLIs (Codex CLI, Claude Code, Antigravity CLI, Gemini CLI) are not bundled. Users install and license them separately.',
   '',
 ];
 writeFileSync(join(rootDir, 'THIRD_PARTY_NOTICES.md'), lines.join('\n'));

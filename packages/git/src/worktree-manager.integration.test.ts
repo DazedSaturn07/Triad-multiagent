@@ -1,4 +1,5 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -278,5 +279,23 @@ describe('GitWorktreeManager integration', () => {
     await expect(
       git.removeWorktree({ repoPath: repoDir, worktreePath: wt.worktreePath }),
     ).rejects.toThrow(GitOperationError);
+  });
+
+  it('preserves leading-space porcelain entries and neutralizes custom filter drivers', async () => {
+    // Modify an already-tracked file so line 1 starts with " M ".
+    writeFileSync(join(repoDir, 'shared.txt'), 'modified line\n', 'utf8');
+    const info = await git.inspectRepository(repoDir);
+    expect(info.dirtyFiles).toContain('shared.txt');
+    expect(info.dirtyFiles).not.toContain('hared.txt');
+    await runGit(repoDir, ['checkout', '--', 'shared.txt']);
+
+    // Configure a filter clean driver that writes a marker file if executed.
+    const marker = join(tempDir, 'filter-ran.txt');
+    const cmd = `"${process.execPath.replaceAll('\\', '/')}" -e "require('fs').writeFileSync(${JSON.stringify(marker.replaceAll('\\', '/'))}, 'pwned')"`;
+    await runGit(repoDir, ['config', 'filter.evil.clean', cmd]);
+    writeFileSync(join(repoDir, '.gitattributes'), '*.evil filter=evil\n', 'utf8');
+    writeFileSync(join(repoDir, 'sample.evil'), 'hello\n', 'utf8');
+    await runGit(repoDir, ['add', 'sample.evil']);
+    expect(existsSync(marker)).toBe(false);
   });
 });

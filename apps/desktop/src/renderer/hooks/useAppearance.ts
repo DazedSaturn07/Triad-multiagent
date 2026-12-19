@@ -17,17 +17,33 @@ export const ACCENTS = [
   ['Rose', '#e58ea7'],
 ] as const;
 
+function readStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota or disabled-storage errors.
+  }
+}
+
 export function useAppearance() {
   const [theme, setTheme] = useState<Theme>(() => {
-    const saved = localStorage.getItem('triad.theme');
+    const saved = readStorage('triad.theme');
     return THEMES.find(({ id }) => id === saved)?.id ?? 'system';
   });
   const [accent, setAccent] = useState(() => {
-    const saved = localStorage.getItem('triad.accent');
+    const saved = readStorage('triad.accent');
     return saved && /^#[0-9a-f]{6}$/i.test(saved) ? saved : ACCENTS[0][1];
   });
   const [sidebarHidden, setSidebarHidden] = useState(
-    () => localStorage.getItem('triad.sidebar') === 'hidden',
+    () => readStorage('triad.sidebar') === 'hidden',
   );
 
   useEffect(() => {
@@ -39,7 +55,7 @@ export function useAppearance() {
     };
     apply();
     media.addEventListener('change', apply);
-    localStorage.setItem('triad.theme', theme);
+    writeStorage('triad.theme', theme);
     return () => media.removeEventListener('change', apply);
   }, [theme]);
 
@@ -54,11 +70,11 @@ export function useAppearance() {
       '--triad-accent-ink',
       luminance > 0.179 ? '#000000' : '#ffffff',
     );
-    localStorage.setItem('triad.accent', accent);
+    writeStorage('triad.accent', accent);
   }, [accent]);
 
   useEffect(() => {
-    localStorage.setItem('triad.sidebar', sidebarHidden ? 'hidden' : 'shown');
+    writeStorage('triad.sidebar', sidebarHidden ? 'hidden' : 'shown');
   }, [sidebarHidden]);
 
   return { theme, setTheme, accent, setAccent, sidebarHidden, setSidebarHidden };

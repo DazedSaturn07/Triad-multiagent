@@ -18,9 +18,10 @@ export function MetricsPanel({ detail, providers = [] }: MetricsPanelProps) {
   const [metrics, setMetrics] = useState<MissionMetrics | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const missionId = detail.mission.id;
   // Recompute when durable state changes, not on every streamed output event.
   const refreshKey = [
-    detail.mission.id,
+    missionId,
     detail.mission.updatedAt,
     detail.attempts.length,
     detail.mergeAttempts.length,
@@ -29,25 +30,25 @@ export function MetricsPanel({ detail, providers = [] }: MetricsPanelProps) {
 
   useEffect(() => {
     let cancelled = false;
-    const [missionId = ''] = refreshKey.split('|');
     void ipcInvoke('mission.metrics', { missionId }).then((res) => {
       if (cancelled) return;
       if (res.ok) {
         setMetrics(res.data);
         setError(null);
       } else {
+        setMetrics(null);
         setError(res.error.message);
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [refreshKey]);
+  }, [missionId, refreshKey]);
 
   if (error) {
     return <p className="text-xs text-fg-muted">Metrics unavailable: {error}</p>;
   }
-  if (!metrics) return null;
+  if (!metrics || metrics.missionId !== missionId) return null;
 
   const passRate =
     metrics.verification.passRate === null

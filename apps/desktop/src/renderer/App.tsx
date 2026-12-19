@@ -67,7 +67,7 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.altKey && e.key >= '1' && e.key <= '8') {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key >= '1' && e.key <= '8') {
         const target = NAV_ITEMS[Number(e.key) - 1];
         if (target) {
           e.preventDefault();
@@ -349,8 +349,8 @@ export function App() {
                 return ok;
               }}
               onSelectMission={async (missionId) => {
-                await ctrl.loadMissionDetail(missionId);
                 const mission = ctrl.missions.find(({ id }) => id === missionId);
+                await ctrl.loadMissionDetail(missionId);
                 setScreen(
                   mission && ['draft', 'planning', 'awaiting_approval'].includes(mission.status)
                     ? 'plan'

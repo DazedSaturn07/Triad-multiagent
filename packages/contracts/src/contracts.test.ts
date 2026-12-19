@@ -7,7 +7,12 @@ import {
   MissionProvidersSchema,
   PlanSchema,
   TriadConfigSchema,
+  createStreamingLineSanitizer,
+  isLoopbackHost,
+  isProtectedPath,
   normalizeWorkerPath,
+  parseApiBaseUrl,
+  redactPayloadSecrets,
   redactSecrets,
   sanitizeStreamText,
   sanitizeUnknownPayload,
@@ -309,5 +314,85 @@ describe('sanitization & secret redaction', () => {
   it('truncates oversized stream output cleanly', () => {
     const out = sanitizeStreamText('x'.repeat(200), 50);
     expect(out).toContain('[truncated 150 chars]');
+  });
+
+  it('hardens protected path checks, 8.3/bidi rejection, URL validation, and streaming redaction', () => {
+    for (const p of [
+      '.env.',
+      '.env ',
+      '.env::$DATA',
+      '.envrc',
+      '.git//config',
+      '.git/hooks/pre-commit',
+      '.triad/triad.db',
+      '.gitattributes',
+      '.gitmodules',
+      '.npmrc ',
+      '.kube/config',
+      'certs/server.pem',
+      'keys/app.key',
+    ]) {
+      expect(isProtectedPath(p), p).toBe(true);
+    }
+    for (const bad of [
+      'GIT~1/config',
+      'ENV~1',
+      'src/file.ts ',
+      'a\u202Eb.ts',
+      'CLOCK$',
+      'a\x7Fb',
+    ]) {
+      expect(normalizeWorkerPath(bad), bad).toBeNull();
+    }
+
+    expect(parseApiBaseUrl('http://127.999.999.999/v1')).toBeNull();
+    expect(parseApiBaseUrl('https://api.example.com:0/v1')).toBeNull();
+    expect(isLoopbackHost('[0:0:0:0:0:0:0:1]')).toBe(true);
+    expect(isLoopbackHost('[::ffff:127.0.0.1]')).toBe(true);
+    expect(TriadConfigSchema.safeParse({ extraUnknown: true }).success).toBe(false);
+
+    // Case-insensitive Google 7-account cap
+    const googleProviders = Array.from({ length: 8 }, (_, i) => ({
+      id: `gem-${i}`,
+      type: 'api' as const,
+      label: `Gemini ${i}`,
+      protocol: 'openai' as const,
+      baseUrl: 'https://GENERATIVELANGUAGE.GOOGLEAPIS.COM/v1beta/openai',
+      model: 'gemini-test',
+      enabled: true,
+    }));
+    expect(TriadConfigSchema.safeParse({ providers: googleProviders }).success).toBe(false);
+
+    // Streaming PEM redaction across lines
+    const sanitizeLine = createStreamingLineSanitizer();
+    const label = 'RSA PRIVATE KEY';
+    expect(sanitizeLine(`-----BEGIN ${label}-----`)).toBe('[REDACTED:PRIVATE_KEY]');
+    expect(sanitizeLine('synthetic-secret-body-line-1')).toBe('[REDACTED:PRIVATE_KEY]');
+    expect(sanitizeLine(`-----END ${label}-----`)).toBe('[REDACTED:PRIVATE_KEY]');
+    expect(sanitizeLine('normal output')).toBe('normal output');
+
+    // JSON/header/URL credentials and export-safe redaction without truncation
+    expect(redactSecrets('{"api_key":"secret-value-12345"}')).toContain('[REDACTED:SECRET]');
+    expect(redactSecrets('X-API-Key: secret-value-12345')).toContain('[REDACTED:SECRET]');
+    expect(redactSecrets('postgres://alice:supersecret@db.local/app')).toContain(
+      '[REDACTED:SECRET]',
+    );
+    const largeArr = Array.from({ length: 250 }, (_, i) => i);
+    const redactedExport = redactPayloadSecrets({
+      maxOutputTokens: 16384,
+      items: largeArr,
+      big: 'a'.repeat(18_000),
+      apiKey: 'should-redact',
+    }) as Record<string, unknown>;
+    expect(redactedExport.maxOutputTokens).toBe(16384);
+    expect((redactedExport.items as number[]).length).toBe(250);
+    expect((redactedExport.big as string).length).toBe(18_000);
+    expect(redactedExport.apiKey).toBe('[REDACTED:FIELD]');
+
+    // __proto__ must not pollute Object.prototype
+    const protoInput = JSON.parse('{"__proto__":{"polluted":true},"ok":1}') as unknown;
+    const protoOut = sanitizeUnknownPayload(protoInput) as Record<string, unknown>;
+    expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+    expect(protoOut.ok).toBe(1);
   });
 });
