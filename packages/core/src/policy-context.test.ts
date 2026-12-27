@@ -24,6 +24,16 @@ describe('protected path guards', () => {
 });
 
 describe('planner, independent critics, and staleness detection', () => {
+  it('flags equivalent ownership hints before scheduling', () => {
+    const plan = buildStructuredPlan('M1', 'Update API', 1, ['codex']);
+    const tasks = plan.tasks.slice(0, 2).map((task, i) => ({
+      ...task,
+      fileOwnershipHints: [i === 0 ? 'src/api/' : './SRC\\./api//users.ts'],
+    }));
+    const [review] = runIndependentCritiques({ ...plan, tasks });
+    expect(review.findings.some((finding) => finding.evidence.includes('overlapping'))).toBe(true);
+  });
+
   it('builds valid DAG plan and two independent critique reports', () => {
     const plan = buildStructuredPlan('M1', 'Build a task tracker', 1, [
       'codex',

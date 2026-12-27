@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import {
   CapabilityReportSchema,
+  normalizeOwnershipHint,
+  ownershipHintsOverlap,
   sanitizeUnknownPayload,
   type ApprovalRecord,
   type ArtifactRecord,
@@ -509,18 +511,6 @@ export class SqliteTriadRepository implements TriadRepository {
   ): TaskRecord[] {
     const safeMax = Number.isFinite(maxConcurrent) ? Math.floor(maxConcurrent) : 1;
     const cappedMax = Math.max(1, Math.min(21, safeMax));
-    const normalizeHint = (hint: string): string =>
-      hint
-        .trim()
-        .replace(/\\/g, '/')
-        .replace(/^(?:\.\/)+/, '')
-        .replace(/\/+$/, '')
-        .toLowerCase();
-    const hintsOverlap = (a: string, b: string): boolean => {
-      if (!a || !b) return false;
-      return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-    };
-
     return this.conn.transaction(() => {
       const all = this.listTasks(missionId);
       const byId = new Map(all.map((t) => [t.id, t]));
@@ -559,7 +549,7 @@ export class SqliteTriadRepository implements TriadRepository {
       const activeHints: string[] = [];
       for (const active of activeTasks) {
         for (const hint of active.fileOwnershipHints) {
-          const norm = normalizeHint(hint);
+          const norm = normalizeOwnershipHint(hint);
           if (norm) activeHints.push(norm);
         }
       }
@@ -580,9 +570,11 @@ export class SqliteTriadRepository implements TriadRepository {
         ) {
           continue;
         }
-        const candidateHints = candidate.fileOwnershipHints.map(normalizeHint).filter(Boolean);
+        const candidateHints = candidate.fileOwnershipHints
+          .map(normalizeOwnershipHint)
+          .filter(Boolean);
         const collides = candidateHints.some((h) =>
-          activeHints.some((active) => hintsOverlap(h, active)),
+          activeHints.some((active) => ownershipHintsOverlap(h, active)),
         );
         if (collides) continue;
 

@@ -27,11 +27,29 @@ function canonicalizeForProtectionCheck(filePath: string): string {
     .split('/')
     .map((segment) => {
       // Strip NTFS alternate data streams and trailing dots/spaces solely for protection checks.
-      const streamStripped = segment.includes(':') ? (segment.split(':')[0] ?? segment) : segment;
-      return streamStripped.replace(/[. ]+$/, '');
+      const stream = segment.indexOf(':');
+      let end = stream < 0 ? segment.length : stream;
+      while (end > 0 && (segment[end - 1] === '.' || segment[end - 1] === ' ')) end--;
+      return segment.slice(0, end);
     })
     .filter((segment) => segment !== '' && segment !== '.');
   return segments.join('/');
+}
+
+/** Comparison key for planning and leasing only. Never use this to authorize file access. */
+export function normalizeOwnershipHint(hint: string): string {
+  return hint
+    .trim()
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((part) => part !== '' && part !== '.')
+    .join('/')
+    .toLowerCase();
+}
+
+export function ownershipHintsOverlap(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 }
 
 export function isProtectedPath(filePath: string): boolean {

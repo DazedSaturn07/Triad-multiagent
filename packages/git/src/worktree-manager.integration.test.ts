@@ -114,6 +114,20 @@ describe('GitWorktreeManager integration', () => {
     ).resolves.toMatchObject({ committed: false, headSha: baseSha, rejectedFiles: ['shared.txt'] });
   });
 
+  it('keeps branch components valid after truncation and suffix removal', async () => {
+    const prefix = 'a'.repeat(43);
+    const wt = await git.createWorktree({
+      repoPath: repoDir,
+      missionId: prefix + '.lock-extended',
+      taskId: '...Task name.lock.LOCK---',
+      baseSha,
+    });
+    expect(wt.branch).toMatch(new RegExp(`^triad/${prefix}/Task-name-[a-f0-9]{8}$`));
+    await expect(
+      git.createWorktree({ repoPath: repoDir, missionId: 'm', taskId: '---...', baseSha }),
+    ).rejects.toMatchObject({ code: 'INVALID_IDENTIFIER' });
+  });
+
   it('isolates concurrent worktrees and merges non-conflicting changes serially', async () => {
     const wt1 = await git.createWorktree({
       repoPath: repoDir,

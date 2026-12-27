@@ -3,6 +3,8 @@ import {
   AgentTaskSchema,
   CritiqueFindingSchema,
   PlanSchema,
+  normalizeOwnershipHint,
+  ownershipHintsOverlap,
   type CritiqueFinding,
   type CritiqueReport,
   type Plan,
@@ -188,20 +190,6 @@ function escapePlanMd(value: string): string {
     .replaceAll('>', '&gt;');
 }
 
-function normalizeHint(hint: string): string {
-  return hint
-    .trim()
-    .replace(/\\/g, '/')
-    .replace(/^(?:\.\/)+/, '')
-    .replace(/\/+$/, '')
-    .toLowerCase();
-}
-
-function hintsOverlap(a: string, b: string): boolean {
-  if (!a || !b) return false;
-  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-}
-
 export function formatPlanMarkdown(plan: Plan, critiques: readonly CritiqueReport[]): string {
   const lines: string[] = [
     `# Mission Plan — Revision ${plan.revision}`,
@@ -343,7 +331,7 @@ export function runIndependentCritiques(plan: Plan): [CritiqueReport, CritiqueRe
   const securityFindings: CritiqueFinding[] = [];
   const taskHints = plan.tasks.map((t) => ({
     id: t.id,
-    hints: (t.fileOwnershipHints ?? []).map(normalizeHint).filter(Boolean),
+    hints: (t.fileOwnershipHints ?? []).map(normalizeOwnershipHint).filter(Boolean),
   }));
   const reportedOverlaps = new Set<string>();
   for (let i = 0; i < taskHints.length; i += 1) {
@@ -352,7 +340,7 @@ export function runIndependentCritiques(plan: Plan): [CritiqueReport, CritiqueRe
     for (let j = i + 1; j < taskHints.length; j += 1) {
       const b = taskHints[j];
       if (!b) continue;
-      const overlap = a.hints.find((ha) => b.hints.some((hb) => hintsOverlap(ha, hb)));
+      const overlap = a.hints.find((ha) => b.hints.some((hb) => ownershipHintsOverlap(ha, hb)));
       if (overlap) {
         const key = `${a.id}:${b.id}`;
         if (!reportedOverlaps.has(key)) {

@@ -451,7 +451,7 @@ describe('SqliteTriadRepository integration', () => {
         title: 'B',
         objective: 'B',
         acceptanceCriteria: ['ok'],
-        fileOwnershipHints: ['./src\\api/users.ts'],
+        fileOwnershipHints: ['./SRC\\./api//users.ts'],
         status: 'ready',
         priority: 9,
         providerPreference: 'auto',

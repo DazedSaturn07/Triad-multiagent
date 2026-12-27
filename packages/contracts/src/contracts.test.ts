@@ -10,7 +10,9 @@ import {
   createStreamingLineSanitizer,
   isLoopbackHost,
   isProtectedPath,
+  normalizeOwnershipHint,
   normalizeWorkerPath,
+  ownershipHintsOverlap,
   parseApiBaseUrl,
   redactPayloadSecrets,
   redactSecrets,
@@ -314,6 +316,22 @@ describe('sanitization & secret redaction', () => {
   it('truncates oversized stream output cleanly', () => {
     const out = sanitizeStreamText('x'.repeat(200), 50);
     expect(out).toContain('[truncated 150 chars]');
+  });
+
+  it('checks Windows stream and trailing path aliases without changing ordinary names', () => {
+    expect(isProtectedPath('config/.aws . /credentials. . :stream')).toBe(true);
+    expect(isProtectedPath('config/.npmrc. . :stream')).toBe(true);
+    expect(isProtectedPath('config/.npmrc.backup')).toBe(false);
+    expect(isProtectedPath('file.name.with.spaces .txt')).toBe(false);
+  });
+
+  it('compares ownership hints by directory boundary, independently of path spelling', () => {
+    const folder = normalizeOwnershipHint('  ./SRC\\.\\api/// ');
+    expect(folder).toBe('src/api');
+    expect(ownershipHintsOverlap(folder, 'src/api/users.ts')).toBe(true);
+    expect(ownershipHintsOverlap('src/api/users.ts', folder)).toBe(true);
+    expect(ownershipHintsOverlap(folder, 'src/apis')).toBe(false);
+    expect(ownershipHintsOverlap(folder, normalizeOwnershipHint('././'))).toBe(false);
   });
 
   it('hardens protected path checks, 8.3/bidi rejection, URL validation, and streaming redaction', () => {

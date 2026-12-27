@@ -326,7 +326,7 @@ CI (`.github/workflows/ci.yml`) runs install, build, lint, format check, typeche
 
 ## 15. Status
 
-Checked on Windows 11 with Node 24.23.0, npm 11.21.3, Git 2.56.1, and Electron 43.9.2. All automated suites, lint, format, and type checks pass. `npm audit --omit=dev` reports no known vulnerabilities, and all production dependencies are MIT or ISC licensed.
+Triad 0.1.1 passed 81 unit tests, 29 integration tests, and a mock mission in Electron 45.8.2 on Windows 11. The local build used Node 24.23.0, npm 11.21.3, and Git 2.56.1. Lint, formatting, and type checks passed. Both production and full dependency audits reported zero known vulnerabilities. The five production npm packages use MIT or ISC licenses.
 
 **Live provider results (24 November 2026):**
 
@@ -337,13 +337,17 @@ Checked on Windows 11 with Node 24.23.0, npm 11.21.3, Git 2.56.1, and Electron 4
 | Claude Code           | Not installed on the test machine.                                                                                                                                                                                                                                                          |
 | Hosted and local APIs | Verified against local servers implementing the OpenAI-compatible and Anthropic protocols. Not yet run against a hosted API or a real local model server.                                                                                                                                   |
 
-**Hosted CI:** both Windows and Ubuntu CI jobs passed on 12 December 2026 at commit `4794dfed` (and subsequent documentation updates at `b4a79f6`; local audit fixes applied on top of `779e250`). This covers automated tests, audits, and static checks, not live provider or desktop platform verification.
+The [CI workflow](https://github.com/DazedSaturn07/Triad-multiagent/actions/workflows/ci.yml) shows Windows and Ubuntu results for each commit. It runs automated tests, audits, and static checks. Live provider checks and desktop installation tests are separate.
 
 **Open items:** live checks of hosted APIs and Ollama or LM Studio, Claude Code, code signing, clean-machine installation, an accessibility audit, and macOS and Linux verification.
 
 ## 16. Changelog
 
-### Unreleased
+### 0.1.1
+
+- Updated Electron to 45.8.2 and unified the renderer and test tooling on Vite 8.4.6.
+- Replaced slow regular expressions in protected path checks, ownership comparisons, and Git branch naming. The planner and scheduler now agree on equivalent directory hints.
+- Prevented truncated worktree branch names from ending in a reserved `.lock` suffix.
 
 - In-app subscription sign-in, named Codex and Claude profiles, and connection tests.
 - Project switching and initialization, variable mission teams, configurable concurrency, and editable task assignments.

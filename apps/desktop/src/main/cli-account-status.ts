@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { createInterface } from 'node:readline';
 import { stripVTControlCharacters } from 'node:util';
 import {
@@ -8,6 +9,8 @@ import {
   type ResolvedSpawnTarget,
 } from '@triad/adapters';
 import type { CliAccount, SubscriptionVendor } from '@triad/contracts';
+
+const { version } = createRequire(import.meta.url)('../../package.json') as { version: string };
 
 const SIGNED_OUT_PATTERN =
   /\b(?:not logged in|not signed in|failed to load saved credentials)\b|"loggedIn"\s*:\s*false/i;
@@ -63,7 +66,7 @@ function codexEmail(target: ResolvedSpawnTarget): Promise<string | undefined> {
         {
           id: 1,
           method: 'initialize',
-          params: { clientInfo: { name: 'triad', version: '0.1.0' } },
+          params: { clientInfo: { name: 'triad', version } },
         },
         { method: 'initialized' },
         { id: 2, method: 'account/read', params: { refreshToken: false } },

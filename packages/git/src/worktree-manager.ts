@@ -66,24 +66,28 @@ function parsePorcelainZ(status: string): string[] {
 }
 
 function sanitizeSlug(raw: string, label: string): string {
-  const cleaned = raw
+  const normalized = raw
     .replace(/[^a-zA-Z0-9._-]/g, '-')
     .replace(/-+/g, '-')
-    .replace(/^[.-]+|[.-]+$/g, '')
-    .replace(/\.lock$/i, '');
-  if (
-    !cleaned ||
-    cleaned === '.' ||
-    cleaned === '..' ||
-    cleaned.includes('..') ||
-    !SLUG_SAFE.test(cleaned)
-  ) {
+    .replace(/^[.-]+/, '');
+  let end = normalized.length;
+  while (end > 0 && (normalized[end - 1] === '.' || normalized[end - 1] === '-')) end--;
+  const hasDoubleDot = normalized.slice(0, end).includes('..');
+  // Truncation can expose a trailing dot or a reserved .lock suffix.
+  end = Math.min(48, end);
+  while (end > 0) {
+    if (normalized[end - 1] === '.' || normalized[end - 1] === '-') end--;
+    else if (end >= 5 && normalized.slice(end - 5, end).toLowerCase() === '.lock') end -= 5;
+    else break;
+  }
+  const cleaned = normalized.slice(0, end);
+  if (!cleaned || hasDoubleDot || !SLUG_SAFE.test(cleaned)) {
     throw new GitOperationError(
       'INVALID_IDENTIFIER',
       `Invalid ${label} for git branch/path: ${raw}`,
     );
   }
-  return cleaned.slice(0, 48).replace(/[.-]+$/g, '');
+  return cleaned;
 }
 
 async function readDiff(rootPath: string, baseSha: string, headSha: string) {

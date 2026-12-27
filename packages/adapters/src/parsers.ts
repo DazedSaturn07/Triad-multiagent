@@ -161,7 +161,7 @@ export function parseClaudeLine(rawLine: string): ParsedProviderLine {
 
   if (evtType === 'assistant') {
     const msg = asRecord(obj.message);
-    let text = '';
+    let text: string;
     if (msg && Array.isArray(msg.content)) {
       text = msg.content
         .map((c) => {

@@ -87,6 +87,7 @@ async function approveAll(
         .join('\n');
       throw new Error(
         `${(err as Error).message}\nmission=${detail.mission.status} ${state}\n${events}`,
+        { cause: err },
       );
     }
     const task = orch
