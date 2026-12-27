@@ -358,14 +358,14 @@ export class TriadOrchestrator {
       );
       const outcome = await handle.done;
       const durationMs = Date.now() - startedAt;
-      const ok = outcome.status === 'succeeded' && /TRIAD_OK/.test(outcome.finalText);
+      const ok = outcome.status === 'succeeded' && outcome.finalText.trim() === 'TRIAD_OK';
       let message: string;
       let errorClass: FailureClass | null = null;
       if (ok) {
         message = `Answered in ${(durationMs / 1000).toFixed(1)}s.`;
       } else if (outcome.status === 'succeeded') {
         errorClass = 'invalid_output';
-        message = `Finished, but the reply did not contain TRIAD_OK: "${sanitizeStreamText(outcome.finalText, 160)}"`;
+        message = `Expected exactly TRIAD_OK, received "${sanitizeStreamText(outcome.finalText, 160)}"`;
       } else {
         errorClass = outcome.errorClass ?? 'internal_error';
         message = sanitizeStreamText(outcome.stderrSummary || `Run ${outcome.status}.`, 500);
@@ -686,6 +686,12 @@ export class TriadOrchestrator {
         status: 'critiqued',
       });
 
+      // Only the current draft should appear in the human approval queue.
+      for (const approval of this.repo.listApprovals(missionId)) {
+        if (approval.action === 'approve_plan' && approval.status === 'pending') {
+          this.repo.resolveApproval(approval.id, 'superseded', 'orchestrator');
+        }
+      }
       const awaitTransition = this.repo.transitionMission(
         missionId,
         'awaiting_approval',
@@ -812,7 +818,12 @@ export class TriadOrchestrator {
 
     const pending = this.repo
       .listApprovals(missionId)
-      .find((a) => a.action === 'approve_plan' && a.status === 'pending');
+      .find(
+        (a) =>
+          a.action === 'approve_plan' &&
+          a.status === 'pending' &&
+          a.evidence.planId === planRecord.id,
+      );
 
     const approval = pending
       ? this.repo.resolveApproval(pending.id, 'approved', actor)

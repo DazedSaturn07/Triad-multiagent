@@ -244,7 +244,7 @@ export interface TriadRepository {
   createApproval(input: CreateApprovalInput): ApprovalRecord;
   resolveApproval(
     approvalId: string,
-    decision: 'approved' | 'rejected',
+    decision: 'approved' | 'rejected' | 'superseded',
     actor: string,
   ): ApprovalRecord;
   getApproval(approvalId: string): ApprovalRecord | null;

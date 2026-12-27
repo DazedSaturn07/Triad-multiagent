@@ -35,13 +35,29 @@ export async function ipcInvoke<C extends IpcChannel>(
       },
     };
   }
-  return window.triad.invoke(channel, payload);
+  try {
+    return await window.triad.invoke(channel, payload);
+  } catch {
+    // A disconnected transport can reject outside the main process error envelope.
+    return {
+      ok: false,
+      error: {
+        code: 'IPC_TRANSPORT_ERROR',
+        message: 'Could not reach the desktop process. Check the connection and try again.',
+        retryable: true,
+      },
+    };
+  }
 }
 
 export async function pickRepoDialog(): Promise<string | null> {
   if (!window.triad) return null;
-  const res = await window.triad.pickRepo();
-  return res.ok ? res.data : null;
+  try {
+    const res = await window.triad.pickRepo();
+    return res.ok ? res.data : null;
+  } catch {
+    return null;
+  }
 }
 
 export function onTriadEvent(listener: (event: EventRecord) => void): () => void {

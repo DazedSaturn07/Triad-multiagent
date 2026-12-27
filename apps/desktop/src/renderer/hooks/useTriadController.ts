@@ -43,6 +43,7 @@ export function useTriadController() {
 
   const activeMissionId = useRef<string | null>(null);
   const activeProjectId = useRef<string | null>(null);
+  const projectLoad = useRef(0);
   const missionLoad = useRef(0);
   const missionListLoad = useRef(0);
   const activeSubId = useRef<string | null>(null);
@@ -203,6 +204,8 @@ export function useTriadController() {
       }
     });
     return () => {
+      missionLoad.current += 1;
+      activeMissionId.current = null;
       unsubscribe();
       const subscriptionId = activeSubId.current;
       activeSubId.current = null;
@@ -211,25 +214,36 @@ export function useTriadController() {
   }, [applyMissionDetail]);
 
   const openProject = async (path: string, initialize = false): Promise<boolean> => {
+    const request = ++projectLoad.current;
     const res = await ipcInvoke(initialize ? 'project.initialize' : 'project.open', { path });
+    if (request !== projectLoad.current) return false;
     if (!res.ok) {
       reportError(res.error.message);
       return false;
     }
-    if (res.data.id !== activeProjectId.current) resetMission();
+    if (res.data.id !== activeProjectId.current) {
+      resetMission();
+      setMissions([]);
+    }
     activeProjectId.current = res.data.id;
     setActiveProject(res.data);
     const listRes = await ipcInvoke('project.list', {});
+    if (request !== projectLoad.current) return false;
     if (listRes.ok) setProjects(listRes.data);
     if (activeProjectId.current === res.data.id) {
       await refreshMissions(res.data.id);
     }
+    if (request !== projectLoad.current) return false;
     reportInfo(`Opened project "${res.data.name}".`);
     return true;
   };
 
   const selectProject = (proj: Project) => {
-    if (proj.id !== activeProjectId.current) resetMission();
+    projectLoad.current += 1;
+    if (proj.id !== activeProjectId.current) {
+      resetMission();
+      setMissions([]);
+    }
     activeProjectId.current = proj.id;
     setActiveProject(proj);
     void refreshMissions(proj.id);

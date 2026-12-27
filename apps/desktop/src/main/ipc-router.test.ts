@@ -316,6 +316,116 @@ describe('TypedIpcRouter security and validation', () => {
     if (!missing.ok) expect(missing.error.code).toBe('PROVIDER_NOT_FOUND');
   });
 
+  it('delivers only the subscribed mission, handles unsubscribe twice and preserves replay order', async () => {
+    const { orch, router, dir } = setup();
+    const project = await orch.openProject(dir);
+    const first = orch.createMission(project.id, 'Write a manual');
+    const second = orch.createMission(project.id, 'Run the examples');
+    const send = vi.fn();
+    const missionId = first.id;
+    const sub = await router.handle('events.subscribe', { missionId, sinceSequence: 0 }, { send });
+    if (!sub.ok) throw new Error(sub.error.message);
+    expect(sub.data.replayed.length).toBeGreaterThan(0);
+    const last = sub.data.replayed.at(-1)?.sequence ?? 0;
+    await orch.planMission(second.id);
+    expect(send).not.toHaveBeenCalled();
+    const stop = orch.eventBus.subscribeAll(() => {
+      throw new Error('A different window closed');
+    });
+    const planned = await router.handle('mission.plan', { missionId });
+    stop();
+    if (!planned.ok) throw new Error(planned.error.message);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ missionId, sequence: last + 1 }));
+    const { subscriptionId } = sub.data;
+    for (const unsubscribed of [true, false]) {
+      expect(await router.handle('events.unsubscribe', { subscriptionId })).toEqual({
+        ok: true,
+        data: { unsubscribed },
+      });
+    }
+    send.mockClear();
+    const revision = planned.data.revision;
+    expect(await router.handle('mission.approvePlan', { missionId, revision })).toMatchObject({
+      ok: true,
+      data: { status: 'approved' },
+    });
+    expect(send).not.toHaveBeenCalled();
+    const next = await router.handle('events.subscribe', { missionId, sinceSequence: last });
+    if (!next.ok) throw new Error(next.error.message);
+    expect(next.data.replayed.map((e) => e.sequence)).toEqual(
+      next.data.replayed.map((_, i) => last + i + 1),
+    );
+    expect(next.data.replayed.some((e) => e.type === 'plan.approved')).toBe(true);
+    router.cleanupAllSubscriptions();
+  }, 20000);
+
+  it('round-trips the mission ledger and forbids integration before a task has run', async () => {
+    const { orch, router, dir } = setup();
+    const project = await orch.openProject(dir);
+    const projectId = project.id;
+    const mission = orch.createMission(projectId, 'Implement filters');
+    const missionId = mission.id;
+    expect(await router.handle('mission.list', { projectId })).toEqual({
+      ok: true,
+      data: [mission],
+    });
+    const plan = await orch.planMission(missionId);
+    orch.approvePlan(missionId, plan.revision);
+    const detail = await router.handle('mission.get', { missionId });
+    if (!detail.ok) throw new Error(detail.error.message);
+    const taskId = detail.data.tasks[0]?.id;
+    expect(await router.handle('mission.metrics', { missionId })).toMatchObject({
+      ok: true,
+      data: { tasks: { total: plan.planJson.tasks.length, done: 0 } },
+    });
+    expect(await router.handle('context.list', { missionId, kind: 'contract' })).toMatchObject({
+      ok: true,
+      data: [{ verificationStatus: 'verified' }],
+    });
+    expect(await router.handle('task.retry', { taskId })).toMatchObject({
+      ok: false,
+      error: { code: 'TASK_NOT_RETRYABLE' },
+    });
+    expect(await router.handle('integration.preview', { taskId })).toMatchObject({
+      ok: false,
+      error: { code: 'TASK_NO_WORKTREE' },
+    });
+    expect(
+      await router.handle('integration.approve', {
+        taskId,
+        expectedBaseSha: 'a'.repeat(40),
+        expectedTaskSha: 'b'.repeat(40),
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'TASK_NOT_INTEGRATABLE' } });
+    expect(await router.handle('task.cancel', { taskId })).toMatchObject({
+      ok: true,
+      data: { status: 'cancelled' },
+    });
+    expect(await router.handle('mission.cancel', { missionId })).toMatchObject({
+      ok: true,
+      data: { status: 'cancelled' },
+    });
+    const report = await router.handle('mission.export', { missionId, format: 'md' });
+    if (!report.ok) throw new Error(report.error.message);
+    expect(existsSync(report.data.path)).toBe(true);
+    expect(await router.handle('system.backup', {})).toMatchObject({
+      ok: false,
+      error: { code: 'BACKUP_DIR_UNCONFIGURED' },
+    });
+    expect(await router.handle('system.pruneLogs', { retentionDays: 7 })).toMatchObject({
+      ok: true,
+      data: { prunedCount: 0 },
+    });
+    expect(await router.handle('project.deleteData', { projectId })).toEqual({
+      ok: true,
+      data: { deleted: true },
+    });
+    expect(await router.handle('mission.get', { missionId })).toMatchObject({
+      ok: false,
+      error: { code: 'MISSION_NOT_FOUND' },
+    });
+  }, 20000);
+
   it('defaults decision approver to user and caps event subscriptions', async () => {
     const { router, dir } = setup();
     const folder = join(dir, 'cap-proj');

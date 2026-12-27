@@ -65,7 +65,7 @@ Triad builds an x64 Windows installer and a portable executable. Find the files 
 | `npm run test:live`     | Live checks against your configured providers (opt-in) |
 | `npm run audit:prod`    | Production dependency advisories                       |
 | `npm run licenses:prod` | Generate `THIRD_PARTY_NOTICES.md`                      |
-| `npm run test:coverage` | Measure unit-test coverage                             |
+| `npm run test:coverage` | Check the 80% unit line coverage minimum               |
 | `npm run package:win`   | Unsigned Windows installer and portable build          |
 
 ## Repository layout

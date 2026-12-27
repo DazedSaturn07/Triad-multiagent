@@ -46,16 +46,15 @@ export function AccountConnect({
   const mountedRef = useRef(true);
   const onReloadRef = useRef(onReload);
   const lastFocusRefresh = useRef(0);
-  const pollInFlight = useRef(false);
   useEffect(() => {
     onReloadRef.current = onReload;
   }, [onReload]);
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
       mountedRef.current = false;
-    },
-    [],
-  );
+    };
+  }, []);
   const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
   const flowActive = starting || flow?.phase === 'waiting' || flow?.phase === 'testing';
   const busy =
@@ -88,9 +87,11 @@ export function AccountConnect({
 
   useEffect(() => {
     let mounted = true;
+    // A previous effect's pending poll must not suppress the new initial check.
+    let pollInFlight = false;
     const check = async () => {
-      if (pollInFlight.current) return;
-      pollInFlight.current = true;
+      if (pollInFlight) return;
+      pollInFlight = true;
       try {
         const result = await ipcInvoke('accounts.status', {});
         if (!mounted || !result.ok) return;
@@ -103,7 +104,7 @@ export function AccountConnect({
           }
         }
       } finally {
-        pollInFlight.current = false;
+        pollInFlight = false;
       }
     };
     void check();

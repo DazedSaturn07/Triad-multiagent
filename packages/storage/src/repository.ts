@@ -990,7 +990,7 @@ export class SqliteTriadRepository implements TriadRepository {
 
   resolveApproval(
     approvalId: string,
-    decision: 'approved' | 'rejected',
+    decision: 'approved' | 'rejected' | 'superseded',
     actor: string,
   ): ApprovalRecord {
     return this.conn.transaction(() => {

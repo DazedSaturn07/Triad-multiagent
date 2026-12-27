@@ -125,7 +125,7 @@ export type ContextRecordKind = z.infer<typeof ContextRecordKindSchema>;
 export const VerificationStatusSchema = z.enum(['proposed', 'verified', 'rejected', 'superseded']);
 export type VerificationStatus = z.infer<typeof VerificationStatusSchema>;
 
-export const ApprovalStatusSchema = z.enum(['pending', 'approved', 'rejected']);
+export const ApprovalStatusSchema = z.enum(['pending', 'approved', 'rejected', 'superseded']);
 export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
 
 export const ApprovalActionSchema = z.enum([
